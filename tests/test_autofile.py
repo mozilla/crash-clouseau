@@ -471,7 +471,7 @@ class TestUnreachableState(_Base):
         super().setUp()
         self.cfg = _cfg(
             unreachable_min_age_days=1095, unreachable_broken_cpu_rate=0.2,
-            unreachable_broken_cpu_min_reports=20, onset=cconfig.ONSET_DEFAULT)
+            unreachable_broken_cpu_min_count=4, onset=cconfig.ONSET_DEFAULT)
         for name, value in (("fetch_signature_stats", (True, {"count": 50, "installs": 50})),
                             ("fetch_recent_channel_stats", {"release": {"installs": 50}}),
                             ("fetch_channel_onsets", {})):
@@ -489,6 +489,9 @@ class TestUnreachableState(_Base):
         return bugzilla_apply.autofile_bug("u-1", _INFO, {}, dossier, "actionable", 70,
                                            dry_run=dry_run, planning=planning)
 
+    def _set_cpu_reports(self, broken, reports):
+        self.noise.return_value = {"broken_cpu_reports": broken, "reports": reports}
+
     def test_an_old_signature_without_a_suspect_declines(self):
         result = self._actionable(self._dossier())
         self.assertFalse(result["filed"])
@@ -497,12 +500,12 @@ class TestUnreachableState(_Base):
         self.noise.assert_not_called()
 
     def test_cpu_share_can_decline_either_unreachable_verdict(self):
-        self.noise.return_value = {"reports": 20, "broken_cpu_rate": 0.2}
+        self._set_cpu_reports(4, 20)
         for origin, age in (("unreachable_unknown", 30), ("unreachable_suspect", None)):
             with self.subTest(origin=origin):
                 result = self._actionable(self._dossier(origin, age))
                 self.assertFalse(result["filed"])
-                self.assertIn("20% of the signature's 20 reports", result["skipped"])
+                self.assertIn("4 (20%) of the signature's 20 reports", result["skipped"])
                 self.assertIn("all channels", result["skipped"])
         self.assertEqual(self.created, [])
         self.noise.assert_called_with(_INFO["signature"], product=_INFO["product"],
@@ -514,10 +517,16 @@ class TestUnreachableState(_Base):
             with self.subTest(origin=origin, age=age):
                 self.assertTrue(self._actionable(self._dossier(origin, age))["filed"])
 
-    def test_cpu_evidence_requires_both_the_share_and_the_report_floor(self):
-        for reports, share in ((19, 0.5), (500, 0.198), (None, None)):
-            with self.subTest(reports=reports, share=share):
-                self.noise.return_value = {"reports": reports, "broken_cpu_rate": share}
+    def test_a_small_signature_mostly_on_raptor_lake_declines(self):
+        self._set_cpu_reports(4, 5)
+        result = self._actionable(self._dossier(age=54))
+        self.assertFalse(result["filed"])
+        self.assertIn("4 (80%) of the signature's 5 reports", result["skipped"])
+
+    def test_cpu_evidence_requires_both_the_share_and_the_raptor_count(self):
+        for broken, reports in ((3, 4), (99, 500), (None, None)):
+            with self.subTest(broken=broken, reports=reports):
+                self._set_cpu_reports(broken, reports)
                 result = self._actionable(self._dossier(age=30))
                 self.assertTrue(result["filed"], result)
 
@@ -542,7 +551,7 @@ class TestUnreachableState(_Base):
         self.noise.assert_not_called()
 
     def test_a_rise_or_unknown_population_spares_either_arm(self):
-        self.noise.return_value = {"reports": 40, "broken_cpu_rate": 0.25}
+        self._set_cpu_reports(10, 40)
         rising = {"beta": {"reports": 20, "installs": 10, "busiest_day": 1}}
         for name, value in (("fetch_channel_onsets", rising),
                             ("fetch_channel_onsets", None),
@@ -560,7 +569,7 @@ class TestUnreachableState(_Base):
         report_bug.fetch_channel_onsets.assert_not_called()
 
     def test_confirmation_can_revisit_a_decline_and_final_dry_run_matches_filing(self):
-        self.noise.return_value = {"reports": 40, "broken_cpu_rate": 0.25}
+        self._set_cpu_reports(10, 40)
         for age in (1095, 30):
             with self.subTest(age=age):
                 dossier = self._dossier(age=age)

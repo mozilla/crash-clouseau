@@ -430,6 +430,18 @@ _POPULATION_RATES = {
     "aurora": {"bit_flip": 0.0675, "broken_cpu": 0.0582, "top_cpu_share": None},
 }
 
+ALL_CHANNEL_DAYS = 182
+
+
+def broken_cpu_share(broken, reports, *, min_share=config.RAPTOR_LAKE_MIN_SHARE,
+                     min_count=config.RAPTOR_LAKE_MIN_COUNT):
+    """Return a positive, unrounded share when both thresholds are met, or ``None``."""
+    if not broken or broken < min_count or not reports:
+        return None
+    share = broken / reports
+    return share if share >= min_share else None
+
+
 # The prose name of each population, so a sentence can say WHOSE population it is quoting.
 POPULATION_LABEL = {
     "nightly": "Firefox-nightly",
@@ -974,6 +986,11 @@ def _shared_address_flips(rows, flips):
                           for r in aggs.get("possible_bit_flips_max_confidence") or []
                           if isinstance(r, dict))
     return min(shared, flips)
+
+
+def all_channel_hardware_noise(signature, product="Firefox"):
+    return hardware_noise(signature, product=product, channel=None,
+                          days=ALL_CHANNEL_DAYS, include_bit_flips=False)
 
 
 def hardware_noise(signature, product="Firefox", channel="nightly", days=MAX_WINDOW_DAYS,

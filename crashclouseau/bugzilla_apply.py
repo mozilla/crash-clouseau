@@ -3213,10 +3213,6 @@ def _suppressions(dossier):
     return sorted(k for k in corroborations.suppressions() if flags.get(k))
 
 
-# All-channel window for the Raptor Lake arm, the one the 2026-11-23 replay measured.
-UNREACHABLE_CPU_DAYS = 182
-
-
 def _unreachable_state_decline(uuid, uuid_info, dossier, cfg):
     """Check the signature's age or Raptor Lake share and the shared filing exceptions."""
     from crashclouseau import report_bug, sigage
@@ -3240,16 +3236,15 @@ def _unreachable_state_decline(uuid, uuid_info, dossier, cfg):
         signature = uuid_info.get("signature")
         if not signature:
             return None
-        noise = sigage.hardware_noise(signature, product=uuid_info.get("product"),
-                                      channel=None, days=UNREACHABLE_CPU_DAYS,
-                                      include_bit_flips=False)
-        share, reports = noise["broken_cpu_rate"], noise["reports"]
-        floor = cfg.get("unreachable_broken_cpu_min_reports") or 0
-        if share is None or share < rate or not reports or reports < floor:
+        noise = sigage.all_channel_hardware_noise(signature, product=uuid_info.get("product"))
+        broken, reports = noise.get("broken_cpu_reports"), noise.get("reports")
+        min_count = cfg.get("unreachable_broken_cpu_min_count") or 0
+        share = sigage.broken_cpu_share(broken, reports, min_share=rate, min_count=min_count)
+        if share is None:
             return None
-        reason = (f"{share:.0%} of the signature's {reports} reports over {UNREACHABLE_CPU_DAYS} "
-                  f"days (all channels) came from the affected Raptor Lake CPU model "
-                  f"(meta bug {sigage.RAPTOR_LAKE_META}).")
+        reason = (f"{broken} ({share:.0%}) of the signature's {reports} reports over "
+                  f"{sigage.ALL_CHANNEL_DAYS} days (all channels) came from the affected "
+                  f"Raptor Lake CPU model (meta bug {sigage.RAPTOR_LAKE_META}).")
 
     recent = report_bug.fetch_recent_channel_stats(uuid_info, cfg.get("population_days") or 30)
     if recent is None:

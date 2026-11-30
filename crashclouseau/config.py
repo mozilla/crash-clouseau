@@ -1145,6 +1145,10 @@ def autofile_product_held(product):
     return bool(over) and over.get("enabled") is False
 
 
+RAPTOR_LAKE_MIN_SHARE = 0.2
+RAPTOR_LAKE_MIN_COUNT = 4
+
+
 def get_agent_autofile(channel=None, product=None):
     """Automatic bug FILING knobs (the only unattended write to Bugzilla).
 
@@ -1223,9 +1227,10 @@ def get_agent_autofile(channel=None, product=None):
         "unreachable_min_age_days": a.get("unreachable_min_age_days", 1095),
         # Raptor Lake share across all channels over 182 days. 0/null disables this check.
         # The 2026-11-23 snapshot put useful unreachable filings at or below 0.119.
-        # The minimum of 20 reports matches bugbot's volume threshold.
-        "unreachable_broken_cpu_rate": a.get("unreachable_broken_cpu_rate", 0.2),
-        "unreachable_broken_cpu_min_reports": a.get("unreachable_broken_cpu_min_reports", 20),
+        # The count floor applies to reports from affected CPUs.
+        "unreachable_broken_cpu_rate": a.get("unreachable_broken_cpu_rate", RAPTOR_LAKE_MIN_SHARE),
+        "unreachable_broken_cpu_min_count": a.get(
+            "unreachable_broken_cpu_min_count", RAPTOR_LAKE_MIN_COUNT),
         # A channel-wide rise can also pass the floor; null disables this rule.
         "onset": _onset_rule(a.get("onset", ONSET_DEFAULT)),
         # Minimum confidence eligible for confirmation below the filing threshold; null disables.
