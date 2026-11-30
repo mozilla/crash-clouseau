@@ -1286,8 +1286,9 @@ def build_hardware_note(corroborations, channel=None, product=None):
     sample = c.get("signature_hardware_sample")
     flip = c.get("signature_bit_flip_rate")
     cpu = c.get("signature_broken_cpu_rate")
+    all_channels = _all_channel_raptor_note(c, product)
     if not sample or (flip is None and cpu is None):
-        return ""
+        return all_channels
     from crashclouseau import sigage
 
     parts = []
@@ -1306,9 +1307,9 @@ def build_hardware_note(corroborations, channel=None, product=None):
                          c.get("signature_bit_flip_aligned"), c.get("signature_bit_flip_shared")),
                      pop_name, 100 * pop_flip))
     if cpu is not None and pop_cpu is not None and cpu >= _HARDWARE_NOTE_LIFT * pop_cpu:
-        parts.append("{:.0f}% come from the known-buggy Intel Raptor Lake (family 6 model 183 "
-                     "stepping 1, bug 1975808; {} population: {:.0f}%)".format(
-                         100 * cpu, pop_name, 100 * pop_cpu))
+        parts.append(f"{cpu:.0%} come from the known-buggy Intel Raptor Lake "
+                     f"({sigage.RAPTOR_LAKE_CPU}, bug {sigage.RAPTOR_LAKE_META}; "
+                     f"{pop_name} population: {pop_cpu:.0%})")
     # Whether the crash we actually analysed is one of the suspect ones. Both flags are recorded
     # for every verdict, so an absent one means "not established" and is left unsaid.
     cpu_known = "report_on_broken_cpu" in c
@@ -1322,8 +1323,19 @@ def build_hardware_note(corroborations, channel=None, product=None):
         note = ("Hardware-error share of this signature: of its {} reports on this channel over "
                 "the last year, {}.{}".format(sample, "; and ".join(parts), tail))
     spread = _cpu_spread_sentence(c, channel, product)
-    if spread:
-        note = (note + " " + spread) if note else spread
+    return " ".join(s for s in (note, all_channels, spread) if s)
+
+
+def _all_channel_raptor_note(corroborations, product):
+    from crashclouseau import sigage
+
+    note = sigage.all_channel_raptor_sentence(
+        corroborations.get("signature_broken_cpu_reports_all_channels"),
+        corroborations.get("signature_hardware_sample_all_channels"), product)
+    if note and "report_on_broken_cpu" in corroborations:
+        note += (" The report analysed above is one of them."
+                 if corroborations["report_on_broken_cpu"]
+                 else " The report analysed above is not one of them.")
     return note
 
 
@@ -1700,6 +1712,7 @@ def build_actionable_comment(uuid_info, stack, dossier, details=None, stats=None
         recent_note,
         build_signature_since_note(corroborations, info.get("buildid")),
         build_nimbus_onset_note(corroborations),
+        _all_channel_raptor_note(corroborations, info.get("product")),
         because,
         build_impact_section(details, verdict),
         build_fix_sections(verdict),

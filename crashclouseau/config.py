@@ -1145,6 +1145,7 @@ def autofile_product_held(product):
     return bool(over) and over.get("enabled") is False
 
 
+# These filing defaults also set the all-channel reporting thresholds.
 RAPTOR_LAKE_MIN_SHARE = 0.2
 RAPTOR_LAKE_MIN_COUNT = 4
 

@@ -1000,6 +1000,21 @@ def _hardware_noise_lines(crash: dict) -> list[str]:
     return out
 
 
+def _all_channel_raptor_lines(crash: dict) -> list[str]:
+    noise = crash.get("hardware_noise_all_channels") or {}
+    sentence = sigage.all_channel_raptor_sentence(
+        noise.get("broken_cpu_reports"), noise.get("reports"), crash.get("product"))
+    if not sentence:
+        return []
+    return [
+        "",
+        sentence,
+        "This alone is not a reason to abstain: real bugs have crashed mostly on these CPUs. It "
+        "matters most when you find no path in correct code to the failing state; then failing "
+        "hardware is a likely explanation, and the analysis should say so.",
+    ]
+
+
 def _days_phrase(days):
     """``"less than a day"`` / ``"1 day"`` / ``"3207 days"``. A crash brief that says "1 days"
     reads as a template, and the point of this block is to be read."""
@@ -1976,6 +1991,7 @@ def _crash_facts(crash: dict) -> list[str]:
     lines += _sibling_lines(crash)
     lines += _fault_address_lines(crash)
     lines += _hardware_noise_lines(crash)
+    lines += _all_channel_raptor_lines(crash)
     lines += _os_cohort_lines(crash)
     # Last of the signature-level block: how old the signature is says whether the crash is new,
     # and this says whether it got WORSE -- the two answers are independent and a rise on an old

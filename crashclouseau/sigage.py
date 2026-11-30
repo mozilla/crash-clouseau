@@ -363,7 +363,8 @@ def first_seen_ever_facts(signatures):
 # Matched EXACTLY, against the same string mozilla/bugbot matches in `bugbot/crash/analyzer.py`,
 # so the two filers cannot disagree about which hardware to distrust. Socorro renders `cpu_info`
 # as a stable "family F model M stepping S", so an exact comparison is the right one.
-BROKEN_CPUS = ("family 6 model 183 stepping 1",)
+RAPTOR_LAKE_CPU = "family 6 model 183 stepping 1"
+BROKEN_CPUS = (RAPTOR_LAKE_CPU,)
 # Raptor Lake crash tracker.
 RAPTOR_LAKE_META = 1975808
 
@@ -431,6 +432,8 @@ _POPULATION_RATES = {
 }
 
 ALL_CHANNEL_DAYS = 182
+# Firefox baseline from the 2026-11-23 all-channel replay.
+POPULATION_ALL_CHANNEL_BROKEN_CPU_RATE = 0.04
 
 
 def broken_cpu_share(broken, reports, *, min_share=config.RAPTOR_LAKE_MIN_SHARE,
@@ -440,6 +443,18 @@ def broken_cpu_share(broken, reports, *, min_share=config.RAPTOR_LAKE_MIN_SHARE,
         return None
     share = broken / reports
     return share if share >= min_share else None
+
+
+def all_channel_raptor_sentence(broken, reports, product=None):
+    """Return an empty string when counts are missing or below the reporting thresholds."""
+    share = broken_cpu_share(broken, reports)
+    if share is None:
+        return ""
+    population = (f"; Firefox population: {POPULATION_ALL_CHANNEL_BROKEN_CPU_RATE:.0%}"
+                  if (product or "Firefox") == "Firefox" else "")
+    return (f"Across all channels over the last {ALL_CHANNEL_DAYS} days, {broken} of this "
+            f"signature's {reports} reports ({share:.0%}) came from the known-buggy Intel "
+            f"Raptor Lake ({RAPTOR_LAKE_CPU}, bug {RAPTOR_LAKE_META}{population}).")
 
 
 # The prose name of each population, so a sentence can say WHOSE population it is quoting.
@@ -989,6 +1004,7 @@ def _shared_address_flips(rows, flips):
 
 
 def all_channel_hardware_noise(signature, product="Firefox"):
+    """Use the same CPU-only window for filing and reporting."""
     return hardware_noise(signature, product=product, channel=None,
                           days=ALL_CHANNEL_DAYS, include_bit_flips=False)
 

@@ -307,6 +307,9 @@ REGISTRY = {
         "Used to audit the alignment exclusion; not consumed by another gate or renderer."),
     "signature_broken_cpu_rate": ("evidence", ("report_bug.py",), ""),
     "signature_hardware_sample": ("evidence", ("report_bug.py",), ""),
+    "signature_broken_cpu_reports_all_channels": (
+        "evidence", ("report_bug.py",), "Measured over `sigage.ALL_CHANNEL_DAYS`."),
+    "signature_hardware_sample_all_channels": ("evidence", ("report_bug.py",), ""),
     "signature_cpu_reports": ("evidence", ("report_bug.py",), ""),
     "signature_cpu_terms": ("evidence", ("report_bug.py",), ""),
     "signature_top_cpu_term": ("evidence", ("report_bug.py",), ""),

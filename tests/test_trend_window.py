@@ -28,6 +28,7 @@ from unittest import mock  # noqa: E402
 from crashclouseau import pushlog, sigtrend  # noqa: E402
 from crashclouseau.agent import orchestrator as orch  # noqa: E402
 from crashclouseau.agent import triage  # noqa: E402
+from tests.offline import OfflineSeedMixin  # noqa: E402
 
 
 def setUpModule():
@@ -195,7 +196,7 @@ class TestOffstackCandidatesUseTheWindow(unittest.TestCase):
             self.assertEqual(orch._offstack_candidates(_ui(), self._cfg()), [])
 
 
-class TestBuildSeedWidensOnARise(unittest.TestCase):
+class TestBuildSeedWidensOnARise(OfflineSeedMixin, unittest.TestCase):
     _RES = {"frames": [{"stackpos": 0, "function": "F", "filename": "a.cpp",
                         "line": 1, "changesets": {}}]}       # off-stack: nothing scored
     _UI = {"uuid": "u-1", "id": 1, "signature": "nsTStringRepr::Length", "buildid": BUILD,

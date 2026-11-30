@@ -32,6 +32,7 @@ from crashclouseau.agent.schema import (  # noqa: E402
     SearchfoxCitation,
     Verdict,
 )
+from tests.offline import OfflineSeedMixin  # noqa: E402
 
 # This module drives `run_evidence_agent` end to end, and one step of it is ONLINE:
 # `_resolve_compiled_out` asks searchfox whether the mechanism's machinery is compiled into the
@@ -225,7 +226,7 @@ class TestOffstackCandidates(unittest.TestCase):
 # --------------------------------------------------------------------------- #
 # build_seed off-stack branch
 # --------------------------------------------------------------------------- #
-class TestBuildSeedOffstack(unittest.TestCase):
+class TestBuildSeedOffstack(OfflineSeedMixin, unittest.TestCase):
     _RES = {"frames": [{"stackpos": 0, "function": "F", "filename": "a.cpp",
                         "line": 1, "changesets": {}}]}       # no scored changesets
     _UI = {"uuid": "u-1", "id": 1, "signature": "nsTStringRepr::Length",
@@ -641,7 +642,7 @@ class TestUserPromptOffstack(unittest.TestCase):
         self.assertNotIn("n20", out)                # capped at 20 on-stack
 
 
-class TestNoiseOnlySeedsGoOffstackToo(unittest.TestCase):
+class TestNoiseOnlySeedsGoOffstackToo(OfflineSeedMixin, unittest.TestCase):
     """A crash whose scored seeds ALL came through anchor/ubiquitous frames is off-stack too.
 
     Crash 139e5aee (2026-08-31, `OOM | unknown | nsGlobalWindowInner::ClearDocumentDependentSlots`):
@@ -859,7 +860,7 @@ class TestPrefFlip(unittest.TestCase):
         self.assertIn("feature-flip", out)             # per-candidate tag
 
 
-class TestPriorSig(unittest.TestCase):
+class TestPriorSig(OfflineSeedMixin, unittest.TestCase):
     """The prior-signature (P4) lookup + corroboration gate + ranking."""
 
     def _fake_bugs(self):
@@ -1054,7 +1055,7 @@ class TestPriorSig(unittest.TestCase):
         self.assertIn("prior-sig", out)                              # per-candidate tag
 
 
-class TestRunEvidenceAgentOffstack(unittest.TestCase):
+class TestRunEvidenceAgentOffstack(OfflineSeedMixin, unittest.TestCase):
     """End-to-end wiring of the off-stack gates + reconcile + observe-only through
     run_evidence_agent (run_crash_triage mocked; no SDK/DB/Redis)."""
 

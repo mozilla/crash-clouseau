@@ -487,6 +487,13 @@ class TestTheBugItFiles(unittest.TestCase):
             stale_since="2025-01-01", stale_bug=2010557)
         self.assertIn("- The failing code was last changed in this bug: [507a4c21a8eb](", c)
 
+    def test_the_all_channel_raptor_lake_share_is_quoted(self):
+        dossier = _preview_dossier(signature_broken_cpu_reports_all_channels=4,
+                                   signature_hardware_sample_all_channels=5)
+        comment = _build_preview(dossier)["comment"]
+        self.assertIn("Across all channels", comment)
+        self.assertIn("4 of this signature's 5 reports (80%)", comment)
+
     def test_an_unknown_landing_keeps_the_origin_wording(self):
         for age in ({}, {"predates_signature": None, "landed": "2024-04-22"},
                     {"predates_signature": False}):

@@ -1186,6 +1186,7 @@ def _minimal_seed(uuid, uuid_info, esc):
     seed["signature_trend"] = orchestrator._signature_trend(info, uuid_info or {}, esc.channel)
     seed["version_rates"] = orchestrator._version_rates(info, esc.channel)
     seed["hardware_noise"] = orchestrator._hardware_noise(info, esc.channel)
+    seed["hardware_noise_all_channels"] = orchestrator._hardware_noise(info, all_channels=True)
     try:
         history = sigage.signature_history(esc.signature, esc.product, esc.channel)
         seed["signature_first_seen_buildid"] = history.get("first_seen")

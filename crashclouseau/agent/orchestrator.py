@@ -975,6 +975,7 @@ def build_seed(uuid):
         # signature-level half of the bit-flip gate (`sigage.hardware_noise`). All None when
         # unknown.
         "hardware_noise": _hardware_noise(info, channel),
+        "hardware_noise_all_channels": _hardware_noise(info, all_channels=True),
         # Reports per day per VERSION on this channel (`sigage.version_rates`): the beta/release
         # counterpart of `signature_trend`, whose unit is the nightly build-day. Crash 0027161c
         # (2026-09-06) is why: 155.0.1 ran at ~5x 155.0's rate, its dot-release diff held one
@@ -1096,34 +1097,23 @@ def _nimbus_onset(info, uuid_info, channel, frames, first_ever=None):
         return dict(nimbus.NO_ONSET, status="failed", recipes=[], others=[])
 
 
-def _hardware_noise(info, channel):
-    """This signature's hardware-error share, for ``_apply_bit_flip_gate``.
+def _hardware_noise(info, channel=None, *, all_channels=False):
+    """Read hardware evidence when the gate is enabled.
 
-    ONE SuperSearch, alongside the two the seed already makes. Asked only when the gate that
-    consumes it is on, and never raises — an unknown share leaves every verdict alone.
-
-    Scoped to the crash's OWN product and channel, which is the whole rule rather than a
-    refinement: re-measured 2026-08-21 over the canary's 52 filings, the same thresholds applied
-    to an all-products/all-channels rate fire on 8 of them and suppress bug 2062219
-    (``nsAtom::IsStatic``, RESOLVED FIXED), because release carries years of failing consumer
-    hardware on a hot signature. See ``sigage.hardware_noise``. Passing the channel through
-    rather than defaulting also keeps this correct for the non-Firefox products the pipeline is
-    being extended to.
-
-    The unknown answer is ``sigage.NO_HARDWARE_NOISE`` and not a second literal: this function
-    and ``hardware_noise`` have to return the same KEYS, and a hand-copied key list is how a new
-    one ends up missing from the disabled path only."""
+    Channel-local data feeds agent suppression. The all-channel sample feeds the prompt and
+    Bugzilla text.
+    """
     from crashclouseau import sigage
 
     empty = dict(sigage.NO_HARDWARE_NOISE)
     if not config.get_agent_bit_flip()["enabled"]:
         return empty
+    signature = info.get("signature", "")
+    product = info.get("product") or "Firefox"
     try:
-        return sigage.hardware_noise(
-            info.get("signature", ""),
-            product=info.get("product") or "Firefox",
-            channel=channel or "nightly",
-        )
+        if all_channels:
+            return sigage.all_channel_hardware_noise(signature, product=product)
+        return sigage.hardware_noise(signature, product=product, channel=channel or "nightly")
     except Exception as exc:                            # pragma: no cover - never break a seed
         logger.warning("agent: hardware-noise lookup failed: %s", exc)
         return empty
@@ -4127,6 +4117,11 @@ def _apply_bit_flip_gate(dossier, seed, before_run=False):
         flags["possible_bit_flip_page_aligned"] = True
     if cpu_rate is not None:
         flags["signature_broken_cpu_rate"] = round(cpu_rate, 3)
+    wide = (seed or {}).get("hardware_noise_all_channels") or {}
+    # Store counts so the threshold can be checked before rounding.
+    if wide.get("broken_cpu_reports") is not None and wide.get("reports"):
+        flags["signature_broken_cpu_reports_all_channels"] = wide["broken_cpu_reports"]
+        flags["signature_hardware_sample_all_channels"] = wide["reports"]
     # The CPU-model spread, recorded and never compared with a threshold: it is what the filed
     # bug prints (`report_bug.build_hardware_note`) and, in prod, the only way to ask later
     # whether concentration predicts anything at all. Swept as a suppressor and killed — see

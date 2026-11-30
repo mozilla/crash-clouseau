@@ -1402,3 +1402,57 @@ class TestTheVendorPrefixedRendering(unittest.TestCase):
         self.assertEqual(out["cpu_reports"], 100)
         self.assertEqual(out["top_cpu_term"], "family 6 model 60 stepping 3")
         self.assertAlmostEqual(out["top_cpu_share"], 0.6)
+
+
+class TestAllChannelRaptorShareIsQuoted(unittest.TestCase):
+    WIDE = {"reports": 5, "broken_cpu_reports": 4}
+
+    def setUp(self):
+        self.enterContext(mock.patch.object(config, "get_agent_bit_flip", return_value=_cfg()))
+
+    def _gated(self, wide):
+        d = _lead()
+        orch._apply_bit_flip_gate(d, _seed(confidence=None, reports=1,
+                                           cpu="family 6 model 158 stepping 12",
+                                           hardware_noise=_noise(reports=1, flip=0.0, cpu=0.0),
+                                           hardware_noise_all_channels=wide))
+        return d
+
+    def test_the_gate_records_it_and_suppresses_nothing(self):
+        d = self._gated(self.WIDE)
+        self.assertEqual(d.verdict.decision, Decision.lead)
+        c = d.corroborations
+        self.assertEqual((c["signature_broken_cpu_reports_all_channels"],
+                          c["signature_hardware_sample_all_channels"]), (4, 5))
+        note = report_bug.build_hardware_note(c, "nightly", product="Firefox")
+        self.assertIn("Across all channels over the last 182 days, 4 of this signature's 5 "
+                      "reports (80%)", note)
+        self.assertIn("bug 1975808; Firefox population: 4%", note)
+        self.assertIn("The report analysed above is not one of them.", note)
+
+    def test_the_brief_quotes_it(self):
+        facts = "\n".join(triage._crash_facts({"hardware_noise_all_channels": self.WIDE}))
+        self.assertIn("4 of this signature's 5 reports (80%)", facts)
+        self.assertIn("not a reason to abstain", facts)
+
+    def test_a_share_rounded_up_to_the_threshold_is_silent(self):
+        # The exact ratio is below 20%, but rounds to 20.0%.
+        self._assert_share_hidden(reports=2001, broken_cpu_reports=400, broken_cpu_rate=0.2)
+
+    def test_too_few_affected_reports_is_silent(self):
+        self._assert_share_hidden(reports=4, broken_cpu_reports=3)
+
+    def test_unknown_counts_are_silent(self):
+        self._assert_share_hidden()
+
+    def _assert_share_hidden(self, **noise):
+        facts = triage._crash_facts({"hardware_noise_all_channels": noise})
+        note = report_bug.build_hardware_note(self._gated(noise).corroborations, "nightly")
+        self.assertNotIn("Across all channels", "\n".join(facts))
+        self.assertNotIn("Across all channels", note)
+
+    def test_the_lookup_reads_every_channel(self):
+        with mock.patch.object(sigage, "hardware_noise") as search:
+            orch._hardware_noise({"signature": "S", "product": "Fenix"}, all_channels=True)
+        search.assert_called_once_with("S", product="Fenix", channel=None, days=182,
+                                       include_bit_flips=False)

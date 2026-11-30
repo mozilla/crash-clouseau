@@ -28,6 +28,7 @@ from crashclouseau.agent.schema import (  # noqa: E402
     StructLayoutCitation,
     Verdict,
 )
+from tests.offline import OfflineSeedMixin  # noqa: E402
 
 # This module drives `run_evidence_agent` end to end, and one step of it is ONLINE:
 # `_resolve_compiled_out` asks searchfox whether the mechanism's machinery is compiled into the
@@ -1490,7 +1491,7 @@ class TestLiveJobUuids(unittest.TestCase):
         self.assertTrue(seen.get("ctx"))  # reaper established an app context off-thread
 
 
-class TestBuildSeed(unittest.TestCase):
+class TestBuildSeed(OfflineSeedMixin, unittest.TestCase):
     def test_none_for_unknown_uuid(self):
         with mock.patch.object(orch.models.CrashStack, "get_by_uuid", return_value=({}, {})):
             self.assertIsNone(orch.build_seed("u-x"))
