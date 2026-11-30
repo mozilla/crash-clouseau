@@ -347,6 +347,7 @@
             "comment_on_existing": "comment",
             "wake_stale": "comment",
             "wake_stale_days": 15,
+            "wake_author_days": 90,
             "population_days": 30,
             "unreachable_min_age_days": 1095,
             "unreachable_broken_cpu_rate": 0.2,

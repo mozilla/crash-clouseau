@@ -2896,10 +2896,22 @@ def _bug_owners(bug_id, timeout=_HTTP_TIMEOUT):
     return {f: (row.get(f) or "").strip() for f in fields}
 
 
-def _stale_bug_requestee(owners, dossier, channel, cfg):
-    """Return ``(person, role)`` for an eligible assignee, then origin author, else ``(None, None)``.
+def _recent_origin(dossier, days):
+    if not days:
+        return True
+    corro = (dossier or {}).get("corroborations") or {}
+    age = corro.get("origin_days_before_build")
+    if age is None:
+        # Older dossiers may only have a rounded age.
+        age = (corro.get("actionable_origin_age") or {}).get("days_before_build")
+    try:
+        return 0 <= float(age) <= float(days)
+    except (TypeError, ValueError):
+        return False
 
-    Authors must also pass the configured component-activity and FIXED-count checks."""
+
+def _stale_bug_requestee(owners, dossier, channel, cfg):
+    """Return ``(person, role)`` for an eligible assignee, then origin author, else ``(None, None)``."""
     from crashclouseau import report_bug
 
     away = cfg.get("needinfo_away_days")
@@ -2918,6 +2930,8 @@ def _stale_bug_requestee(owners, dossier, channel, cfg):
         person = report_bug._person_for_account(assignee)
         if usable(person):
             return person, "assignee"
+    if not _recent_origin(dossier, cfg.get("wake_author_days")):
+        return None, None
     author = report_bug._needinfo_person((dossier or {}).get("candidate"), channel)
     if not usable(author) or report_bug._inactive_author(
             author, cfg.get("author_fixed_days"), cfg.get("author_fixed_min")):

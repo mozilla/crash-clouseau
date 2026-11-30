@@ -801,18 +801,18 @@ class TestTheOrchestrator(unittest.TestCase):
         self.assertEqual(d.candidate.node, "5017c221a10c")
 
     def test_the_age_gate_waives_itself_for_the_awaited_works_origin(self):
-        # The signature is four years old and the routed origin is from 2025: the flip that
-        # killed the verification run ("landed 612 days after the signature") does not apply to
-        # a bucket, whose onset is not the catch-all's.
         d, seed = self._routed()
-        seed = dict(seed, signature_first_seen_buildid="20220906224751",
-                    candidate_pushdates={"9583cc38e7cb": "2025-03-20T10:00:00+00:00"})
-        with mock.patch("crashclouseau.sigage.pushdate_for_node") as pd:
+        seed = dict(seed, buildid="20250401000000", signature_first_seen_buildid="20220906224751",
+                    candidate_pushdates={d.candidate.node: "2025-03-27T00:00:00+00:00"})
+        with mock.patch("crashclouseau.sigage.pushdate_for_node",
+                        return_value="2025-03-20T00:00:00+00:00") as pd:
             orch._apply_signature_age_gate(d, seed)
-            pd.assert_not_called()
+        pd.assert_called_once_with(d.candidate.node, seed["channel"])
         self.assertEqual(d.verdict.decision, Decision.actionable)
-        self.assertEqual(d.corroborations["hang_bucket_age_waived"], "20220906224751")
-        self.assertNotIn("actionable_origin_postdates_signature", d.corroborations)
+        self.assertEqual(d.corroborations["hang_bucket_age_waived"],
+                         seed["signature_first_seen_buildid"])
+        self.assertEqual(d.corroborations["origin_days_before_build"], 12)
+        self.assertNotIn("actionable_origin_age", d.corroborations)
 
     def test_only_awaited_work_ensures_an_actionable_title(self):
         d = _actionable(["x/y.cpp"])

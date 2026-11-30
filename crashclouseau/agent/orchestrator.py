@@ -2356,33 +2356,32 @@ def _frequency_regression_reasons(seed):
 
 
 def _actionable_origin_age_facts(seed, first_seen, pushdate):
-    """Return the candidate's landing date and age relative to the crash build.
-
-    ``predates_signature`` compares landing with every available first-seen build.
-    Sibling builds are recorded separately and excluded from that comparison.
-    Return ``{}`` without a landing, crash build, or parseable first-seen build."""
+    """Return the unrounded build-relative age and optional signature-ordering facts."""
     from crashclouseau import sigage
 
-    s = seed or {}
     push_dt = sigage.to_datetime(pushdate)
-    # Stringify buildids so `to_datetime` does not interpret an integer buildid as an epoch.
-    build_dt = sigage.to_datetime(str(s["buildid"])) if s.get("buildid") else None
+    # to_datetime interprets integers as epoch seconds.
+    build_dt = sigage.to_datetime(str(seed.get("buildid") or ""))
     if push_dt is None or build_dt is None:
         return {}
+    days = (build_dt - push_dt).total_seconds() / 86400
+    facts = {"origin_days_before_build": days}
+    if not first_seen:
+        return facts
+
     clocks = [sigage.to_datetime(str(c)) for c in (
-        first_seen, s.get("signature_first_seen_ever"), s.get("signature_first_seen_any")) if c]
+        first_seen, seed.get("signature_first_seen_ever"),
+        seed.get("signature_first_seen_any")) if c]
     clocks = [c for c in clocks if c is not None]
     if not clocks:
-        return {}
-    age = {
-        "landed": push_dt.strftime("%Y-%m-%d"),
-        "days_before_build": round((build_dt - push_dt).total_seconds() / 86400.0, 1),
-        "predates_signature": all(push_dt <= c for c in clocks),
-    }
-    older = _older_sibling(s, push_dt)
+        return facts
+    age = {"landed": push_dt.strftime("%Y-%m-%d"), "days_before_build": round(days, 1),
+           "predates_signature": all(push_dt <= c for c in clocks)}
+    older = _older_sibling(seed, push_dt)
     if older:
         age["older_sibling"] = older
-    return {"actionable_origin_age": age}
+    facts["actionable_origin_age"] = age
+    return facts
 
 
 def _older_sibling(seed, landed):
@@ -2432,20 +2431,15 @@ def _apply_signature_age_gate(dossier, seed):
     skeptic-survived chain, and neither prod culprit showed the pattern. A confident
     second-opinion refute already covers the case where such a chain is genuinely wrong.
 
-    Keyed off pre-computed seed keys, so it is a no-op OFFLINE (eval seeds carry no
-    ``signature_first_seen_buildid``, and the check for it comes first). Online, a candidate the
-    agent found outside the seeded window — via blame, so with no pre-computed landing date —
-    gets ONE hg ``json-rev`` lookup (``sigage.pushdate_for_node``) rather than being skipped:
-    that silent skip let a 126-day-stale lead ship at 80% worth-investigating in prod
-    (``0cf2a052-2eae-4228-824f-6284d0260728``). Timing that still cannot be resolved is a no-op —
-    unknown timing must not penalise a verdict. Mutates ``dossier`` in place; never raises."""
+    Also records build-relative age for actionable origins."""
     v = dossier.verdict if dossier is not None else None
-    if v is None:
+    cand = dossier.candidate if dossier is not None else None
+    if v is None or cand is None or not cand.node:
         return
+    seed = seed or {}
+    actionable = v.decision == Decision.actionable
     cfg = config.get_agent_signature_age()
-    if not cfg["enabled"]:
-        return
-    first_seen = (seed or {}).get("signature_first_seen_buildid")
+    first_seen = seed.get("signature_first_seen_buildid")
     # THE FAMILY'S CLOCK, when this name is a RENAME. A handoff predecessor (`sigfamily`: an
     # older name that STOPPED on the build this one started) dates the crash, not the name, so
     # the comparison below runs from the older of the two first-seens -- a renamer landing two
@@ -2457,7 +2451,7 @@ def _apply_signature_age_gate(dossier, seed):
     # `first_seen` (the predecessor's oldest build on the channel, ~178 days), never the
     # unbounded table -- see `sigage.first_seen_ever` for why that would be a regression.
     family_clock = None
-    for p in (seed or {}).get("signature_predecessors") or []:
+    for p in seed.get("signature_predecessors") or []:
         fb = str((p or {}).get("first_build") or "")
         if fb and (family_clock is None or fb < family_clock[0]):
             family_clock = (fb, p.get("signature"))
@@ -2465,54 +2459,31 @@ def _apply_signature_age_gate(dossier, seed):
         first_seen = family_clock[0]
     else:
         family_clock = None
-    cand = dossier.candidate
-    if not first_seen or cand is None or not cand.node:
-        return
-    if v.decision == Decision.actionable and (dossier.corroborations or {}).get(
-            "hang_awaited_origin"):
-        # A BUCKET of a catch-all signature has its own onset, and the signature's first-seen is
-        # not it: `shutdownhang | ... nsThreadPool::ShutdownWithTimeout` is four years old while
-        # the Suggest ingest that hangs it shipped in 2025. The candidate here is the blame of
-        # the awaited work's own line (`_apply_hang_origin_gate`), so "landed after the
-        # signature" says nothing about whether it is where that code comes from. Waived and
-        # recorded; the wait gate still owns the mechanism.
+    if not cfg["enabled"]:
+        first_seen = None
+    if first_seen and actionable and (dossier.corroborations or {}).get("hang_awaited_origin"):
+        # The catch-all signature's first build cannot date an individual hang bucket.
         dossier.corroborations = {**dossier.corroborations, "hang_bucket_age_waived": first_seen}
+        first_seen = None
+    if not first_seen and not (actionable and seed.get("buildid") and "candidate_pushdates" in seed):
         return
+
     from crashclouseau import sigage
 
-    channel = (seed or {}).get("channel")
-    pushdate = ((seed or {}).get("candidate_pushdates") or {}).get(cand.node)
-    if pushdate is not None and channel and channel != sigage.ORIGIN_CHANNEL:
-        # THE SEEDED DATE IS AN ARRIVAL DATE OFF NIGHTLY, and this gate needs a LANDING date.
-        # `pushlog.collect` stamps every changeset with the push date in the repo it was read
-        # from, and on a release branch a whole cycle arrives in ONE push -- measured, four
-        # members of beta push 27990 all report 2026-08-13T14:15:59 against a central
-        # 2026-07-21T09:46:48, a 23.2-day shift, and members of push 27533 drift 6.9 to 34.8
-        # days. Comparing that against the signature's first-seen buildid clamps a lead whose
-        # changeset PREDATES the crash, which is the "new on beta, long-lived on nightly" class
-        # (3 of 77 emulated beta selections) this gate is most likely to be wrong about.
-        #
-        # ONE hg lookup for the ONE chosen candidate, cached per (node, channel) and usually
-        # already warm -- the backout gate and the git-commit link both go through `json_rev`.
-        # It resolves central first and falls back to the channel repo, which is the genuine
-        # uplift answer. `None` keeps the seeded date rather than losing the gate.
+    channel = seed.get("channel")
+    pushdate = (seed.get("candidate_pushdates") or {}).get(cand.node)
+    if pushdate is None or (channel and channel != sigage.ORIGIN_CHANNEL):
+        # A branch push can be later than the original landing.
         pushdate = sigage.pushdate_for_node(cand.node, channel) or pushdate
-    if pushdate is None:
-        # The agent chose a candidate that was not in the seeded pushlog window (it found it
-        # via blame), so no landing date was pre-computed for it. Resolve it now with ONE hg
-        # lookup. This only ever runs online: an offline seed carries no
-        # `signature_first_seen_buildid` and returned above, so the gate stays a no-op there.
-        pushdate = sigage.pushdate_for_node(cand.node, channel)
-    if pushdate is None:
-        return
-    landed_after = sigage.days_landed_after_first_seen(first_seen, pushdate)
-    if v.decision == Decision.actionable:
-        # Record before the return so origins that pass the age gate can qualify for the waiver.
+    if actionable:
         dossier.corroborations = {**(dossier.corroborations or {}),
                                   **_actionable_origin_age_facts(seed, first_seen, pushdate)}
+    if not first_seen or pushdate is None:
+        return
+    landed_after = sigage.days_landed_after_first_seen(first_seen, pushdate)
     if landed_after is None or landed_after <= cfg["min_age_days"]:
         return
-    if v.decision == Decision.actionable:
+    if actionable:
         # THE SIGN FLIPS for an `actionable` verdict. Its candidate is named as the ORIGIN of the
         # failing code (blame), and a changeset that landed after the signature was already
         # crashing cannot be that -- the owner and the component would be routed off the wrong

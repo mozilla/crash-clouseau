@@ -207,6 +207,22 @@ class TestWhatTheGatesDoWithIt(unittest.TestCase):
                          {"landed": "2025-12-25", "days_before_build": 6.5,
                           "predates_signature": True})
 
+    def test_wake_routing_uses_the_unrounded_landing_window(self):
+        for landed_after in (-90.01, 0.01):
+            with self.subTest(landed_after=landed_after):
+                d = _actionable()
+                orch._apply_signature_age_gate(d, dict(_seed(landed_after), buildid=_FIRST_SEEN))
+                self.assertAlmostEqual(d.corroborations["origin_days_before_build"], -landed_after)
+                self.assertFalse(bugzilla_apply._recent_origin(d.model_dump(), 90))
+
+    def test_a_known_landing_can_route_a_wake_without_signature_history(self):
+        d = _actionable()
+        seed = dict(_seed(-6.5), buildid=_FIRST_SEEN, signature_first_seen_buildid=None)
+        orch._apply_signature_age_gate(d, seed)
+        self.assertEqual(d.corroborations["origin_days_before_build"], 6.5)
+        self.assertNotIn("actionable_origin_age", d.corroborations)
+        self.assertTrue(bugzilla_apply._recent_origin(d.model_dump(), 90))
+
     def test_an_origin_the_signature_was_reported_before_is_not_fresh(self):
         # Three days after the first-seen build is within the age gate's tolerance,
         # but fails the waiver's stricter ordering check.

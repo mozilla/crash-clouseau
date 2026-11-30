@@ -1240,6 +1240,8 @@ def get_agent_autofile(channel=None, product=None):
         # Stale-bug eligibility is checked by `bugzilla_apply._wake_stale_bug`.
         "wake_stale": wake_mode(a.get("wake_stale")),
         "wake_stale_days": a.get("wake_stale_days") or 15,
+        # 0 or None disables the author age check.
+        "wake_author_days": a.get("wake_author_days", 90),
         # Channel overlays enable the release/ESR title prefix and tracking nomination. New bugs
         # also carry `affected` fields for the crash's own train and the live trains on which
         # Socorro reports its signature. See `report_bug._train_flag` and

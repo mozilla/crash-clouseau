@@ -575,6 +575,11 @@ The comment includes the activity date, actionable analysis, and triage-owner as
 requests to resolve the bug. When `needinfo` is enabled, pending flags must be readable; an
 existing request to the owner is preserved. A new flag, when needed, shares the comment's PUT.
 
+The wake tries the assignee first, then the origin author, then the triage owner. The author
+must pass the activity checks, and the changeset must have landed no more than
+`agent.autofile.wake_author_days` days before the crash build (90 by default).
+`0` or `null` disables the age check.
+
 Every wake requires a positive `agent.comment_novelty` verdict, including when adding needinfo.
 A confirmed rate or build-day spike bypasses the check, which excludes crash statistics,
 and is recorded as `wake_stale.spike`. An unavailable spike lookup falls back to the novelty

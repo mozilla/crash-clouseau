@@ -59,11 +59,11 @@ class _WakeBase(_Base):
             self.addCleanup(p.stop)
         report_bug.build_bug_preview.return_value = _STALE_PREVIEW
 
-    def _wake(self, mode="shadow", dossier=None, **over):
-        over = dict({"wake_stale": mode, "wake_stale_days": 15}, **over)
-        return self._file(verdict="actionable", confidence=70,
-                          dossier=dossier or {"candidate": {"node": "c065adeeac27", "bug": 1}},
-                          **over)
+    def _wake(self, mode="shadow", dossier=None, origin_age=None, **over):
+        over = {"wake_stale": mode, "wake_author_days": 90, **over}
+        dossier = {"candidate": {"node": "c065adeeac27", "bug": 1},
+                   "corroborations": {"origin_days_before_build": origin_age}, **(dossier or {})}
+        return self._file(verdict="actionable", confidence=70, dossier=dossier, **over)
 
 
 class TestTheModes(_WakeBase):
@@ -377,7 +377,7 @@ class TestTheRequestee(_WakeBase):
 
     def test_the_assignee_comes_first(self):
         bugzilla_apply._bug_owners.return_value = dict(_OWNERS, assigned_to="karlt@moz.example")
-        res = self._wake(mode="comment")
+        res = self._wake(mode="comment", origin_age=120)
         self.assertEqual(self._asked(res), ("assignee", "karlt@moz.example", ""))
         self.assertEqual(res["wake_stale"]["triage_owner"], "owner@moz.example")
         self.assertEqual(self.puts[0][1], dict({"comment": {"body": "the stale-bug comment"}},
@@ -390,19 +390,41 @@ class TestTheRequestee(_WakeBase):
         res = self._wake(mode="comment")
         self.assertEqual((res["filed"], res["needinfo"]), (True, "karlt@moz.example"))
 
-    def test_an_active_author_comes_next(self):
+    def test_an_active_author_of_a_recent_origin_comes_next(self):
         report_bug._needinfo_person.return_value = dict(_AUTHOR)
-        with mock.patch.object(report_bug, "_component_activity", return_value=True) as act:
-            res = self._wake(mode="comment", author_active_days=365)
+        with mock.patch.object(report_bug, "_component_activity", return_value=True) as activity:
+            res = self._wake(mode="comment", origin_age=90, author_active_days=365)
         self.assertEqual(self._asked(res), ("author", "nika@moz.example", ""))
-        act.assert_called_once_with("nika@moz.example", "Core", "DOM", 365)
+        activity.assert_called_once_with("nika@moz.example", "Core", "DOM", 365)
+
+    def test_legacy_origin_timing_can_still_route_to_the_author(self):
+        report_bug._needinfo_person.return_value = dict(_AUTHOR)
+        dossier = {"corroborations": {"actionable_origin_age": {"days_before_build": 30}}}
+        res = self._wake(mode="comment", dossier=dossier)
+        self.assertEqual(self._asked(res), ("author", "nika@moz.example", ""))
+
+    def test_origins_outside_the_landing_window_ask_the_triage_owner(self):
+        report_bug._needinfo_person.return_value = dict(_AUTHOR)
+        for age in (120, None, "?"):
+            with self.subTest(age=age):
+                res = self._wake(mode="comment", origin_age=age)
+                self.assertEqual(self._asked(res),
+                                 ("triage owner", "owner@moz.example", "triage owner"))
+        report_bug._needinfo_person.assert_not_called()
+
+    def test_a_disabled_age_limit_asks_the_author_at_any_age(self):
+        report_bug._needinfo_person.return_value = dict(_AUTHOR)
+        for days in (0, None):
+            with self.subTest(days=days):
+                res = self._wake(mode="comment", origin_age=120, wake_author_days=days)
+                self.assertEqual(self._asked(res), ("author", "nika@moz.example", ""))
 
     def test_an_author_quiet_in_the_component_leaves_the_triage_owner(self):
         report_bug._needinfo_person.return_value = dict(_AUTHOR)
         for activity in (False, None):
             with self.subTest(activity), \
                     mock.patch.object(report_bug, "_component_activity", return_value=activity):
-                res = self._wake(mode="comment", author_active_days=365)
+                res = self._wake(mode="comment", origin_age=30, author_active_days=365)
             self.assertEqual(self._asked(res),
                              ("triage owner", "owner@moz.example", "triage owner"))
 
@@ -410,8 +432,8 @@ class TestTheRequestee(_WakeBase):
         report_bug._needinfo_person.return_value = dict(_AUTHOR)
         with mock.patch.object(report_bug, "_recent_fixes", return_value=2), \
                 mock.patch.object(report_bug, "_component_activity", return_value=True):
-            res = self._wake(mode="comment", author_active_days=365, author_fixed_days=182,
-                             author_fixed_min=7)
+            res = self._wake(mode="comment", origin_age=30, author_active_days=365,
+                             author_fixed_days=182, author_fixed_min=7)
         self.assertEqual(res["wake_stale"]["asked_as"], "triage owner")
 
     def test_unusable_accounts_are_skipped(self):
@@ -425,7 +447,7 @@ class TestTheRequestee(_WakeBase):
         for name, user in cases.items():
             self.users = {"karlt@moz.example": user, "nika@moz.example": user}
             with self.subTest(name):
-                res = self._wake(mode="comment", needinfo_away_days=90)
+                res = self._wake(mode="comment", origin_age=30, needinfo_away_days=90)
                 self.assertEqual(res["wake_stale"]["asked_as"], "triage owner")
 
     def test_an_away_triage_owner_is_still_asked_and_recorded(self):
@@ -451,8 +473,9 @@ class TestTheRequestee(_WakeBase):
 
     def test_a_failed_lookup_falls_back_to_the_triage_owner(self):
         report_bug._needinfo_person.side_effect = RuntimeError("hg down")
-        res = self._wake(mode="comment")
+        res = self._wake(mode="comment", origin_age=30)
         self.assertEqual(self._asked(res), ("triage owner", "owner@moz.example", "triage owner"))
+        report_bug._needinfo_person.assert_called_once()
 
 
 class TestTheTriageOwnerLookup(_WakeBase):
@@ -691,9 +714,11 @@ class TestTheConfig(unittest.TestCase):
     def test_defaults_and_the_shipped_value(self):
         with mock.patch.object(config, "get_agent", return_value={"autofile": {}}):
             cfg = config.get_agent_autofile("nightly")
-        self.assertEqual((cfg["wake_stale"], cfg["wake_stale_days"]), ("off", 15))
+        self.assertEqual((cfg["wake_stale"], cfg["wake_stale_days"], cfg["wake_author_days"]),
+                         ("off", 15, 90))
         shipped = config.get_agent_autofile("nightly", product="Fenix")
-        self.assertEqual((shipped["wake_stale"], shipped["wake_stale_days"]), ("comment", 15))
+        self.assertEqual((shipped["wake_stale"], shipped["wake_stale_days"],
+                          shipped["wake_author_days"]), ("comment", 15, 90))
 
 
 class TestTheDeclineRecord(unittest.TestCase):

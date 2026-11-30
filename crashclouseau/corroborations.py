@@ -165,10 +165,13 @@ REGISTRY = {
         "origins. The floor is waived; prefer the triage owner and omit author needinfo if "
         "unavailable."),
     "actionable_origin_age": (
-        "evidence", ("report_bug.py", "templates/crashstack.html"),
+        "evidence", ("bugzilla_apply.py", "report_bug.py", "templates/crashstack.html"),
         "Candidate timing: `{landed, days_before_build, predates_signature, older_sibling?}` "
         "from `orchestrator._actionable_origin_age_facts`. The filer checks this timing for "
         "the installation-floor waiver; sibling builds are excluded from `predates_signature`."),
+    "origin_days_before_build": (
+        "evidence", ("bugzilla_apply.py",),
+        "Unrounded days from the origin's landing to the crash build, used for stale wakes."),
 
     # -- signature crash RATE (`sigtrend.trend_facts`) -----------------------------------------
     # The quantity the build-day spike rule structurally cannot compute, and the reason bug
