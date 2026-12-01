@@ -63,6 +63,68 @@ class TestFrames(unittest.TestCase):
         self.assertFalse(r8.retraced(None))
 
 
+class TestAmbiguous(unittest.TestCase):
+    """`tests/r8/mapping.txt`: `a.b.f:13` is a span mismatch, R8 prints 50 `<OR>` 51 `<OR>` 52."""
+
+    def setUp(self):
+        import rs_retrace
+        from pathlib import Path
+
+        self.retracer = rs_retrace.Retracer(Path(__file__).parent / "r8" / "mapping.txt")
+        self.exc = {"exception": {"values": [{"stacktrace": {
+            "module": "java.lang", "type": "IllegalStateException", "frames": [
+                {"module": "a.b", "function": "f", "lineno": 13, "filename": "SourceFile"},
+                {"module": "a.b", "function": "c", "lineno": 2, "filename": "SourceFile"}]}}]}}
+        self.text = "java.lang.IllegalStateException\n\tat a.b.f(SourceFile:13)\n" \
+                    "\tat a.b.c(SourceFile:2)"
+
+    def test_structured(self):
+        exc = r8.retrace_exception(self.retracer, self.exc)
+        frames = exc["exception"]["values"][0]["stacktrace"]["frames"]
+        self.assertEqual([(f["function"], f["lineno"], f.get("ambiguous", False)) for f in frames],
+                         [("three", 50, True), ("init", 180, False)])
+        with mock.patch.object(java, "_locate_methods") as locate:
+            jframes, _ = java.inspect_java_stacktrace(None, "abc", java_exception=exc,
+                                                      get_full_path=_no_path, retraced=True)
+        self.assertEqual([f["line_trusted"] for f in jframes], [False, True])
+        # Its method is located in the source like an untrusted frame's.
+        self.assertEqual([f["function"] for f in locate.call_args.args[0]], ["three"])
+        self.assertFalse(java.exception_chain(dict(exc), get_full_path=_no_path)[0][0][
+            "line_trusted"])
+        spike = spike_escalation._frames_from_java_exception(
+            {"java_exception": exc, "r8_mapping_task": "T"})
+        self.assertEqual([(f["line_trusted"], f["line_ambiguous"]) for f in spike],
+                         [(False, True), (True, False)])
+
+    def test_text(self):
+        text = r8.retrace_text(self.retracer, self.text)
+        self.assertIn("<OR>", text)
+        jframes, _ = java.inspect_java_stacktrace(text, "abc", get_full_path=_no_path,
+                                                  locate_methods=False, retraced=True)
+        self.assertEqual([(f["function"], f["line"], f["line_trusted"]) for f in jframes],
+                         [("three", 50, False), ("init", 180, True)])
+
+    def test_prompt(self):
+        from crashclouseau.agent import orchestrator
+
+        frames = [{"stackpos": 0, "function": "three", "filename": "GeckoEngine.kt", "line": 50,
+                   "line_ambiguous": True},
+                  {"stackpos": 1, "function": "init", "filename": "GeckoEngine.kt", "line": 180}]
+        text = orchestrator._stack_text(frames, line_numbers_trusted=True, java=True)
+        self.assertIn("(reported line 50: ambiguous in the R8 mapping, unreliable)", text)
+        self.assertIn("GeckoEngine.kt:180", text)
+
+
+def _is_sqlite():
+    try:
+        return db.engine.dialect.name == "sqlite"
+    except Exception:
+        return False
+
+
+# Builds (and drops) its own few tables: a private sqlite database only. On Postgres the same
+# round trip runs against the full schema in `test_r8_cluster`.
+@unittest.skipUnless(_is_sqlite(), "creates and drops its own tables")
 class TestStored(unittest.TestCase):
     def setUp(self):
         self.enterContext(app.app_context())
@@ -104,7 +166,8 @@ class TestReadBack(unittest.TestCase):
     def _get(self, retraced):
         info = {"id": 1, "channel": "nightly", "java": "jhash"}
         with mock.patch.object(models.UUID, "get_bid_chan_by_uuid", return_value=dict(info)), \
-                mock.patch.object(models.R8Stack, "has", return_value=retraced), \
+                mock.patch.object(models.R8Stack, "get",
+                                  return_value=set() if retraced else None), \
                 mock.patch.object(models.db.session, "query"):
             return models.CrashStack.get_by_uuid("u1")[1]
 

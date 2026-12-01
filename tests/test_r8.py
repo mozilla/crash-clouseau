@@ -162,36 +162,115 @@ class TestBuildTask(unittest.TestCase):
     SIGNING = {"payload": {"upstreamArtifacts": [{"taskId": "B", "taskType": "build"}]}}
     BUILD = {"metadata": {"name": "build-apk-fenix-nightly"}}
     STATUS = {"status": {"runs": [{"resolved": "2026-11-19T23:13:00.000Z"}]}}
+    BID = "20261119211919"
+    GOOD, OTHER = "2016197311", "2016198631"  # 11-19 23:00 / 11-26 20:00
+
+    def setUp(self):
+        self.enterContext(mock.patch.dict(r8._BUILDS, clear=True))
+        self.enterContext(mock.patch.dict(r8._MISSES, clear=True))
+        self.enterContext(mock.patch.dict(r8._LOADED, clear=True))
+        self.load = self.enterContext(mock.patch.object(r8, "_load", return_value="R"))
 
     def _json(self, url):
         if url.endswith("/status"):
             return self.STATUS
         return self.BUILD if url.endswith("/task/B") else self.SIGNING
 
-    def test_build_task(self):
-        with mock.patch.object(r8.tcindex, "_leaf", return_value="S") as leaf, \
-                mock.patch.object(r8, "_get_json", side_effect=self._json):
-            self.assertEqual(r8._build_task("nightly", "20261119211919", "2016197311"), "B")
-        self.assertEqual(leaf.call_args[0][3], "fenix-nightly")
+    def _resolving(self):
+        return (mock.patch.object(r8.tcindex, "_leaf", return_value="S"),
+                mock.patch.object(r8, "_get_json", side_effect=self._json))
 
-    def test_version_code_of_another_build(self):
-        # 2016198631 encodes 2026-11-26 20:00, not this 11-19 build.
-        with mock.patch.object(r8.tcindex, "_leaf", return_value="S"), \
-                mock.patch.object(r8, "_get_json", side_effect=self._json):
-            self.assertIsNone(r8._build_task("nightly", "20261119211919", "2016198631"))
+    def test_resolve_build(self):
+        leaf, get = self._resolving()
+        with leaf as leaf, get:
+            build = r8._resolve_build("nightly", self.BID)
+        self.assertEqual((build.task, str(build.end)), ("B", "2026-11-19 23:13:00+00:00"))
+        self.assertEqual(leaf.call_args[0][3], "fenix-nightly")
+        self.assertTrue(r8._version_code_fits(build, self.GOOD))
+        self.assertFalse(r8._version_code_fits(build, self.OTHER))
+        self.assertTrue(r8._version_code_fits(build, None))
+
+    def test_a_report_cannot_warm_or_poison_the_build(self):
+        leaf, get = self._resolving()
+        with leaf, get:
+            # No versionCode first (the clustering path), then a mismatching report: refused.
+            self.assertEqual(r8.retracer_for("Fenix", "nightly", self.BID), ("B", "R"))
+            self.assertEqual(r8.retracer_for("Fenix", "nightly", self.BID, self.OTHER),
+                             (None, None))
+            # ...and the mismatch cost nothing to the next valid report.
+            self.assertEqual(r8.retracer_for("Fenix", "nightly", self.BID, self.GOOD),
+                             ("B", "R"))
+        r8._BUILDS.clear()
+        with leaf, get:
+            self.assertEqual(r8.retracer_for("Fenix", "nightly", self.BID, self.OTHER),
+                             (None, None))
+            self.assertEqual(r8.retracer_for("Fenix", "nightly", self.BID, self.GOOD),
+                             ("B", "R"))
+
+    def test_misses_are_remembered(self):
+        with mock.patch.object(r8, "_resolve_build", return_value=None) as resolve:
+            for _ in range(2):
+                self.assertEqual(r8.retracer_for("Fenix", "nightly", self.BID), (None, None))
+        self.assertEqual(resolve.call_count, 1)
+
+    def test_a_failure_never_escapes(self):
+        with mock.patch.object(r8, "_resolve_build", side_effect=RuntimeError("index down")):
+            self.assertEqual(r8.retracer_for("Fenix", "nightly", self.BID), (None, None))
+        self.load.side_effect = RuntimeError("disk full")
+        r8._MISSES.clear()
+        r8._BUILDS[("nightly", self.BID)] = r8._Build("B", None, None)
+        self.assertEqual(r8.retracer_for("Fenix", "nightly", self.BID), (None, None))
+
+    def test_no_download_makes_no_network_call(self):
+        with mock.patch.object(r8, "_resolve_build") as resolve:
+            self.assertEqual(r8.retracer_for("Fenix", "nightly", self.BID, download=False),
+                             (None, None))
+        resolve.assert_not_called()
+        r8._BUILDS[("nightly", self.BID)] = r8._Build("B", None, None)
+        self.assertEqual(r8.retracer_for("Fenix", "nightly", self.BID, download=False),
+                         ("B", "R"))
+        self.load.assert_called_with("B", False)
 
     def test_version_code_hour(self):
-        self.assertEqual(str(r8.version_code_hour("2016197311")), "2026-11-19 23:00:00+00:00")
+        self.assertEqual(str(r8.version_code_hour(self.GOOD)), "2026-11-19 23:00:00+00:00")
         self.assertIsNone(r8.version_code_hour("1"))
         self.assertIsNone(r8.version_code_hour(None))
 
-    def test_misses_are_remembered(self):
-        with mock.patch.object(r8, "_build_task", return_value=None) as build, \
-                mock.patch.dict(r8._MISSES, clear=True):
-            for _ in range(2):
-                self.assertEqual(r8.retracer_for("Fenix", "nightly", "20261119211919"),
-                                 (None, None))
-        self.assertEqual(build.call_count, 1)
+
+class TestDownload(unittest.TestCase):
+    def test_an_interrupted_stream_is_a_miss(self):
+        import tempfile
+
+        from urllib3.exceptions import ProtocolError
+
+        class Response:
+            status_code = 200
+            headers = {"Content-Encoding": "gzip"}
+
+            class raw:
+                @staticmethod
+                def stream(*args, **kwargs):
+                    yield b"\x1f\x8b"
+                    raise ProtocolError("Connection broken")
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+        with tempfile.TemporaryDirectory() as d, \
+                mock.patch.object(r8.net, "get", return_value=Response()):
+            path = os.path.join(d, "B.mapping.gz")
+            self.assertFalse(r8._download("B", path))
+            self.assertEqual(os.listdir(d), [])
+
+    def test_a_stalled_download_is_cut(self):
+        # The read timeout is per chunk: a trickle would never trip it, the deadline does.
+        with mock.patch.object(r8.time, "monotonic", side_effect=[1, 10 ** 6]), \
+                open(os.devnull, "wb") as sink:
+            with self.assertRaises(ValueError):
+                r8._copy([b"a", b"b"], sink, 5)
 
 
 if __name__ == "__main__":

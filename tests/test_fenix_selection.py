@@ -259,7 +259,9 @@ class TestThePseudoProtoIsLineFree(unittest.TestCase):
 
     def test_our_frames_only_capped_at_six(self):
         proto = dc.java_proto(_trace("javax.crypto.IllegalBlockSizeException", _KEYSTORE))
-        frames = proto.split(" | ")[1:]
+        # `java | <exception class> | <frames>`: the class keeps two exceptions at one site apart.
+        self.assertEqual(proto.split(" | ")[1], "javax.crypto.IllegalBlockSizeException")
+        frames = proto.split(" | ")[2:]
         self.assertEqual(len(frames), dc.JAVA_PROTO_FRAMES)
         self.assertTrue(all(config.is_java_package(f) for f in frames), frames)
         self.assertEqual(frames[0],
@@ -270,7 +272,7 @@ class TestThePseudoProtoIsLineFree(unittest.TestCase):
 
     def test_no_frame_of_ours_falls_back_to_the_first_three_of_anyone(self):
         proto = dc.java_proto(_trace("java.lang.RuntimeException", _FRAMEWORK_ONLY))
-        self.assertEqual(proto.split(" | ")[1:], [
+        self.assertEqual(proto.split(" | ")[2:], [
             "android.app.servertransaction.PendingTransactionActions$StopInfo.run"
             "(PendingTransactionActions.java)",
             "android.os.Handler.handleCallback(Handler.java)",
@@ -285,7 +287,8 @@ class TestThePseudoProtoIsLineFree(unittest.TestCase):
              None),
         ]) + "\tat android.app.\n"          # Socorro truncates the column mid-frame
         self.assertEqual(dc.java_proto(trace), (
-            "java | org.mozilla.fenix.debugsettings.crashtools.CrashToolsKt"
+            "java | java.lang.ArithmeticException | org.mozilla.fenix.debugsettings.crashtools."
+            "CrashToolsKt"
             "$$ExternalSyntheticLambda4.invoke(R8$$SyntheticClass)"))
 
     def test_nothing_parses_to_nothing(self):
@@ -316,7 +319,8 @@ class TestGetUuidsJava(unittest.TestCase):
         trace = "java.lang.IllegalStateException\n\tat a.b.c(SourceFile:4)"
         signatures, _ = self._fetch(_hits(trace), cap=5)
         proto = signatures[JAVA_RISING]["protos"][NEWEST][0]["proto"]
-        self.assertEqual(proto, "java | org.mozilla.fenix.Site.run(Site.kt)")
+        self.assertEqual(proto, "r8 | java.lang.IllegalStateException | "
+                                "org.mozilla.fenix.Site.run(Site.kt)")
         self.assertEqual(self.retracer.call_args.args, ("Fenix", "nightly", BIDS[-1]))
 
     def _fetch(self, hits, cap, installs=3, bids=(NEWEST,)):

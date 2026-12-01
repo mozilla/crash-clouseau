@@ -157,8 +157,10 @@ def _frames_from_exception(java_exception, node, trusted):
             original = "at {}.{}({}{})".format(
                 module, function, filename, ":{}".format(lineno) if lineno is not None else ""
             )
+            # A frame the R8 mapping left ambiguous (`r8`: several candidates) is not a line.
             frames.append(
-                _frame(module, function, _int_line(lineno), original, len(frames), node, trusted)
+                _frame(module, function, _int_line(lineno), original, len(frames), node,
+                       trusted and not f.get("ambiguous"))
             )
             raw.append(filename)
     return frames, raw
@@ -169,7 +171,12 @@ def _frames_from_text(st, node, trusted):
     (the OUTER exception only -- Socorro's text has no ``Caused by:`` block)."""
     frames, raw = [], []
     lines = (x.strip() for x in st.split("\n"))
-    for line in (x for x in lines if x.startswith("at ")):
+    for line in (x for x in lines if x.startswith(("at ", "<OR>"))):
+        if line.startswith("<OR>"):
+            # A retraced alternative (`r8`): the frame above it is ambiguous.
+            if frames:
+                frames[-1]["line_trusted"] = False
+            continue
         if len(frames) >= MAX_FRAMES:
             break
         m = JAVA_PAT1.match(line)
@@ -327,8 +334,11 @@ def inspect_java_stacktrace(
             return [], set()
         frames, raw = _frames_from_text(st, node, trusted)
     files, resolved = _resolve_files(frames, raw, get_full_path)
-    if locate_methods and not trusted:
-        _locate_methods(frames, resolved, node, channel)
+    # Only frames whose line cannot be used need their method span: all of them, or a
+    # retraced stack's ambiguous ones.
+    untrusted = [f for f in frames if not f["line_trusted"]]
+    if locate_methods and untrusted:
+        _locate_methods(untrusted, resolved, node, channel)
     return frames, files
 
 
@@ -349,7 +359,7 @@ def exception_chain(java_exception, get_full_path=None):
             original = "at {}.{}({}{})".format(module, function, f.get("filename") or "",
                                                "" if lineno is None else ":{}".format(lineno))
             mine.append(_frame(module, function, _int_line(lineno), original, len(mine), "",
-                               trusted))
+                               trusted and not f.get("ambiguous")))
             raw.append(f.get("filename") or "")
         frames.extend(mine)
         chain.append(mine)

@@ -1622,7 +1622,10 @@ def _cluster_dossiers(signatureid, protohash, channel, product=None):
         .join(sib, Dossier.uuidid == sib.id)
         .join(sib_build, sib_build.id == sib.buildid)
         .filter(
-            sib.signatureid == signatureid,
+            # A retraced Java shape is the same crash under each build's R8 signature; any
+            # other shape is keyed on its signature as before.
+            or_(sib.signatureid == signatureid,
+                db.select(R8Proto.protohash).where(R8Proto.protohash == protohash).exists()),
             sib.protohash == protohash,
             sib_build.channel == channel,
             *product_clause,
@@ -1793,6 +1796,8 @@ class UUID(db.Model):
         build (one row per proto cluster per build -- the ingest's own dedup). ``force`` skips
         that check: an operator asking for THIS uuid (``/api/tasks/trigger``) gets its row."""
         protohash = utils.hash(proto)
+        if (proto or "").startswith(R8_PROTO_PREFIX):
+            R8Proto.add(protohash)
         ret = True
         if not force:
             q = (
@@ -2335,40 +2340,74 @@ class Score(db.Model):
         return res
 
 
+# A Java proto-signature computed on a RETRACED stack (`datacollector.java_proto`).
+R8_PROTO_PREFIX = "r8 | "
+
+
 class R8Stack(db.Model):
     """A stored Java stack retraced from its build's R8 mapping (``r8``): its line numbers are
-    source lines, whatever ``java.trust_line_numbers`` says."""
+    source lines, whatever ``java.trust_line_numbers`` says, except at the ``ambiguous``
+    stack positions (comma-separated), where the mapping names several candidates."""
 
     __tablename__ = "r8_stacks"
 
     uuidid = db.Column(db.Integer, db.ForeignKey("uuids.id", ondelete="CASCADE"),
                        primary_key=True)
     task = db.Column(db.String(32))
+    ambiguous = db.Column(db.Text, default="")
 
-    def __init__(self, uuidid, task):
+    def __init__(self, uuidid, task, ambiguous=""):
         self.uuidid = uuidid
         self.task = task
+        self.ambiguous = ambiguous
 
     @staticmethod
-    def set(uuidid, task):
-        """Record the mapping's build task for *uuidid*'s Java stack, or clear it (None)."""
+    def set(uuidid, task, ambiguous=()):
+        """Record the mapping's build task (and the ambiguous stack positions) for *uuidid*'s
+        Java stack, or clear it (task None)."""
         row = db.session.get(R8Stack, uuidid)
+        positions = ",".join(str(p) for p in sorted(ambiguous))
         if task and row is None:
-            db.session.add(R8Stack(uuidid, task))
+            db.session.add(R8Stack(uuidid, task, positions))
         elif task:
-            row.task = task
+            row.task, row.ambiguous = task, positions
         elif row is not None:
             db.session.delete(row)
 
     @staticmethod
-    def has(uuidid):
+    def get(uuidid):
+        """The ambiguous stack positions of a retraced stack, or None when not retraced."""
         try:
-            return db.session.get(R8Stack, uuidid) is not None
+            row = db.session.get(R8Stack, uuidid)
         except Exception:
             # A DB without the table yet (`_ensure_tables` failed) reads as "not retraced".
             logger.warning("Cannot read r8_stacks", exc_info=True)
             db.session.rollback()
-            return False
+            return None
+        if row is None:
+            return None
+        return {int(p) for p in (row.ambiguous or "").split(",") if p}
+
+    @staticmethod
+    def has(uuidid):
+        return R8Stack.get(uuidid) is not None
+
+
+class R8Proto(db.Model):
+    """A proto-signature hash computed on a retraced Java stack: the same shape on every build,
+    so its cluster (``_cluster_dossiers``) spans R8's per-build Socorro signatures."""
+
+    __tablename__ = "r8_protos"
+
+    protohash = db.Column(db.String(56), primary_key=True)
+
+    def __init__(self, protohash):
+        self.protohash = protohash
+
+    @staticmethod
+    def add(protohash):
+        if db.session.get(R8Proto, protohash) is None:
+            db.session.add(R8Proto(protohash))
 
 
 class CrashStack(db.Model):
@@ -2427,7 +2466,8 @@ class CrashStack(db.Model):
         css = []
         uuidid = UUID.get_id(uuid)
         if java:
-            R8Stack.set(uuidid, frames.get("r8_task"))
+            ambiguous = [f["stackpos"] for f in frames["frames"] if f.get("line_trusted") is False]
+            R8Stack.set(uuidid, frames.get("r8_task"), ambiguous if frames.get("r8_task") else ())
         for frame in frames["frames"]:
             cs = CrashStack(
                 uuidid,
@@ -2528,7 +2568,8 @@ class CrashStack(db.Model):
         # `java.trust_line_numbers` re-labels history consistently. A native stack's lines are
         # always trusted (the compiler-drift caveat is the prompt's, not this flag's), and so
         # are a Java stack's once retraced from its R8 mapping.
-        retraced = bool(is_java) and R8Stack.has(uuidid)
+        ambiguous = R8Stack.get(uuidid) if is_java else None
+        retraced = ambiguous is not None
         uuid_info["r8_retraced"] = retraced
         line_trusted = (not is_java) or config.java_trust_line_numbers() or retraced
 
@@ -2561,7 +2602,9 @@ class CrashStack(db.Model):
             url, filename = utils.get_file_url(
                 repo_url, frame.filename, frame.node, frame.line, frame.original
             )
-            if not line_trusted and url and frame.filename and frame.node:
+            # A position the R8 mapping left ambiguous is not a source line.
+            frame_trusted = line_trusted and frame.stackpos not in (ambiguous or ())
+            if not frame_trusted and url and frame.filename and frame.node:
                 # No `#l<line>` anchor onto a line the frame does not really point at.
                 url = url.split("#l")[0]
             stack.append(
@@ -2569,7 +2612,8 @@ class CrashStack(db.Model):
                     "stackpos": frame.stackpos,
                     "filename": filename,
                     "function": frame.function,
-                    "line_trusted": line_trusted,
+                    "line_trusted": frame_trusted,
+                    "line_ambiguous": frame.stackpos in (ambiguous or ()),
                     # The binary the frame is in (e.g. ``xul.dll``) -- Socorro puts it
                     # between the frame number and the function in the stack it pre-fills
                     # into a crash bug, so the bug comment (report_bug) needs it too.
@@ -4909,7 +4953,7 @@ def _prune_daily(model, days):
 
 
 _ADDED_TABLES = ("archetypes", "chandaily", "feedback", "hot_engine_audit", "impact",
-                 "onset_picks", "r8_stacks", "reviewnote", "selection", "sigdaily",
+                 "onset_picks", "r8_protos", "r8_stacks", "reviewnote", "selection", "sigdaily",
                  "spike_escalations", "sweepmarks")
 
 

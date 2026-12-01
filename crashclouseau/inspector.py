@@ -55,10 +55,11 @@ def git2hg(git_hash):
     return hg_hash
 
 
-def get_crash_data(uuid):
-    """Get the crash data from Socorro, Fenix Java stacks deobfuscated (``r8``)."""
+def get_crash_data(uuid, download=True):
+    """Get the crash data from Socorro, Fenix Java stacks deobfuscated (``r8``; ``download``
+    False only uses a mapping already cached)."""
     data = socorro.ProcessedCrash.get_processed(uuid)
-    return r8.deobfuscate(data[uuid])
+    return r8.deobfuscate(data[uuid], download=download)
 
 
 def get_crash(

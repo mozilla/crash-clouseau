@@ -20,7 +20,6 @@ import tempfile
 import threading
 import time
 
-import requests
 import rs_retrace
 
 from . import config, net, tcindex
@@ -38,17 +37,28 @@ DISK_MAX = int(os.environ.get("CLOUSEAU_R8_DISK_MAX") or 32)
 LOADED_MAX = 1
 # Mappings are 17 MB gzipped (221 MB plain): anything far above is not one.
 MAX_DOWNLOAD = 100 * 1024 * 1024
-DOWNLOAD_TIMEOUT = (10, 120)
+DOWNLOAD_TIMEOUT = (10, 60)
+# Wall clock for one download (the read timeout above is per chunk): ~2.5 s when healthy.
+DOWNLOAD_DEADLINE = 90
 # A build without a mapping is asked again after this long (a transient failure looks alike).
 MISS_TTL = 3600
 
 _LOCK = threading.RLock()
 _LOADED = OrderedDict()  # build task id -> rs_retrace.Retracer
-_TASKS = {}  # (channel, buildid) -> build task id
+_BUILDS = {}  # (channel, buildid) -> _Build
 _MISSES = {}  # (channel, buildid) -> time of the miss
 
 
 # ------------------------------------------------------------------ finding the mapping
+
+
+class _Build(object):
+    """A build's ``build-apk-*`` task and the window its versionCode hour must fall in."""
+
+    __slots__ = ("task", "pushed", "end")
+
+    def __init__(self, task, pushed, end):
+        self.task, self.pushed, self.end = task, pushed, end
 
 
 def version_code_hour(code):
@@ -68,8 +78,8 @@ def _get_json(url):
     return tcindex._json(r) if r.status_code == 200 else None
 
 
-def _build_task(channel, buildid, version_code=None):
-    """The ``build-apk-*`` task id of (channel, buildid), or None."""
+def _resolve_build(channel, buildid):
+    """The ``_Build`` of (channel, buildid) from TaskCluster, or None."""
     served = tcindex._served(channel, "Fenix")
     if served is None or not re.match(r"^\d{14}$", buildid or ""):
         return None
@@ -85,45 +95,46 @@ def _build_task(channel, buildid, version_code=None):
         build = _get_json("{}/task/{}".format(tcindex.QUEUE, tid)) or {}
         if not (build.get("metadata") or {}).get("name", "").startswith("build-apk-"):
             continue
-        if not _version_code_fits(tid, pushed, version_code):
-            return None
-        return tid
+        status = _get_json("{}/task/{}/status".format(tcindex.QUEUE, tid)) or {}
+        runs = (status.get("status") or {}).get("runs") or []
+        resolved = (runs[-1].get("resolved") if runs else None) or ""
+        end = datetime.fromisoformat(resolved.replace("Z", "+00:00")) if resolved else None
+        return _Build(tid, pushed, end)
     return None
 
 
-def _version_code_fits(task_id, pushed, version_code):
-    """Whether the versionCode hour is in [push hour, build end]: the hour is gradle's, which
-    is neither the push nor the build task's start (11-26: push 19:31, code 20:00, build
-    22:03-22:12)."""
+def _version_code_fits(build, version_code):
+    """Whether a REPORT's versionCode hour is in its build's [push hour, build end]: the hour
+    is gradle's, neither the push nor the build task's start (11-26: push 19:31, code 20:00,
+    build 22:03-22:12). No code, or no build end, is no evidence against the build."""
     hour = version_code_hour(version_code)
-    if hour is None:
+    if hour is None or build.end is None:
         return True
-    status = _get_json("{}/task/{}/status".format(tcindex.QUEUE, task_id)) or {}
-    runs = (status.get("status") or {}).get("runs") or []
-    resolved = (runs[-1].get("resolved") if runs else None) or ""
-    if not resolved:
-        return True
-    end = datetime.fromisoformat(resolved.replace("Z", "+00:00"))
-    if pushed.replace(minute=0, second=0) <= hour <= end:
+    if build.pushed.replace(minute=0, second=0) <= hour <= build.end:
         return True
     logger.warning("r8: versionCode %s (%s) is not build task %s (%s-%s)", version_code,
-                   hour, task_id, pushed, end)
+                   hour, build.task, build.pushed, build.end)
     return False
 
 
-def _copy(chunks, sink):
+def _copy(chunks, sink, deadline):
     size = 0
     for chunk in chunks:
         size += len(chunk)
         if size > MAX_DOWNLOAD:
             raise ValueError("mapping larger than {} bytes".format(MAX_DOWNLOAD))
+        if time.monotonic() > deadline:
+            raise ValueError("mapping download over {} s".format(DOWNLOAD_DEADLINE))
         sink.write(chunk)
 
 
 def _download(task_id, path):
-    """The gzipped mapping of *task_id* at *path*; False when there is none."""
+    """The gzipped mapping of *task_id* at *path*; False when there is none. Never raises:
+    an interrupted stream (urllib3's ``ProtocolError`` escapes ``r.raw``) costs the mapping,
+    not the caller's tick."""
     url = "{}/task/{}/artifacts/{}".format(tcindex.QUEUE, task_id, MAPPING_ARTIFACT)
     tmp = path + ".part"
+    deadline = time.monotonic() + DOWNLOAD_DEADLINE
     try:
         with net.get(url, stream=True, timeout=DOWNLOAD_TIMEOUT,
                      headers={"Accept-Encoding": "gzip"}) as r:
@@ -134,13 +145,13 @@ def _download(task_id, path):
             with open(tmp, "wb") as out:
                 # Stored gzipped: keep the bytes as served, or gzip a plain answer.
                 if r.headers.get("Content-Encoding") == "gzip":
-                    _copy(r.raw.stream(1 << 20, decode_content=False), out)
+                    _copy(r.raw.stream(1 << 20, decode_content=False), out, deadline)
                 else:
                     with gzip.open(out, "wb", 6) as plain:
-                        _copy(r.iter_content(1 << 20), plain)
+                        _copy(r.iter_content(1 << 20), plain, deadline)
         os.replace(tmp, path)
         return True
-    except (requests.RequestException, OSError, ValueError) as exc:
+    except Exception as exc:
         logger.warning("r8: mapping of %s not downloaded: %s", task_id, exc)
         if os.path.exists(tmp):
             os.remove(tmp)
@@ -154,15 +165,16 @@ def _evict():
         os.remove(f)
 
 
-def _load(task_id):
-    """A Retracer for *task_id* (downloaded, cached on disk, kept in memory), or None."""
+def _load(task_id, download=True):
+    """A Retracer for *task_id* (downloaded, cached on disk, kept in memory), or None.
+    ``download`` False only uses what is already on disk or loaded."""
     if task_id in _LOADED:
         _LOADED.move_to_end(task_id)
         return _LOADED[task_id]
     os.makedirs(CACHE_DIR, exist_ok=True)
     path = os.path.join(CACHE_DIR, task_id + ".mapping.gz")
     if not os.path.exists(path):
-        if not _download(task_id, path):
+        if not download or not _download(task_id, path):
             return None
         _evict()
     os.utime(path)
@@ -172,7 +184,7 @@ def _load(task_id):
         with gzip.open(path, "rb") as src, os.fdopen(fd, "wb") as dst:
             shutil.copyfileobj(src, dst, 1 << 20)
         retracer = rs_retrace.Retracer(Path(plain))
-    except (OSError, ValueError) as exc:
+    except Exception as exc:
         logger.warning("r8: mapping of %s unreadable: %s", task_id, exc)
         os.remove(path)
         return None
@@ -185,23 +197,40 @@ def _load(task_id):
     return retracer
 
 
-def retracer_for(product, channel, buildid, version_code=None):
-    """``(build task id, Retracer)`` for a Fenix build, or ``(None, None)``."""
+def retracer_for(product, channel, buildid, version_code=None, download=True):
+    """``(build task id, Retracer)`` for a Fenix build, or ``(None, None)``; never raises.
+
+    The BUILD is cached (its task, its versionCode window); each REPORT's versionCode is
+    checked against it, so one report can neither warm nor poison the build for the others.
+    ``download`` False makes no network call at all (a web request's title)."""
     if product not in PRODUCTS or not config.java_retrace():
         return None, None
     key = (channel, str(buildid or ""))
-    with _LOCK:
-        if time.time() - _MISSES.get(key, 0) < MISS_TTL:
-            return None, None
-        task_id = _TASKS.get(key)
-        if task_id is None:
-            task_id = _build_task(channel, key[1], version_code)
-        retracer = _load(task_id) if task_id else None
-        if retracer is None:
-            _MISSES[key] = time.time()
-            return None, None
-        _TASKS[key] = task_id
-        return task_id, retracer
+    try:
+        with _LOCK:
+            build = _BUILDS.get(key)
+            if build is None:
+                if not download or time.time() - _MISSES.get(key, 0) < MISS_TTL:
+                    return None, None
+                build = _resolve_build(channel, key[1])
+                if build is None:
+                    _MISSES[key] = time.time()
+                    return None, None
+                _BUILDS[key] = build
+            if not _version_code_fits(build, version_code):
+                return None, None
+            # A recent failed download of a resolved build: not retried every report.
+            if download and time.time() - _MISSES.get(key, 0) < MISS_TTL:
+                return None, None
+            retracer = _load(build.task, download)
+            if retracer is None:
+                if download:
+                    _MISSES[key] = time.time()
+                return None, None
+            return build.task, retracer
+    except Exception:
+        logger.warning("r8: no mapping for %s/%s", channel, buildid, exc_info=True)
+        return None, None
 
 
 # ------------------------------------------------------------------ retracing
@@ -295,14 +324,14 @@ def _retrace_value(retracer, value):
 
 
 def retrace_text(retracer, text):
-    """*text* (a ``java_stack_trace``) retraced, or unchanged without a retracer or on error."""
+    """*text* (a ``java_stack_trace``) retraced, or None (no retracer, no text, an error)."""
     if retracer is None or not text:
-        return text
+        return None
     try:
         return retracer.retrace(text)
     except Exception:
         logger.warning("r8: a stack trace was not retraced", exc_info=True)
-        return text
+        return None
 
 
 def retrace_exception(retracer, java_exception):
@@ -376,7 +405,7 @@ def _signature_of(text, java_exception):
 # ------------------------------------------------------------------ entry points
 
 
-def deobfuscate(data):
+def deobfuscate(data, download=True):
     """The processed crash with its Java stacks retraced, or *data* itself when not
     applicable. The originals stay under ``*_obfuscated``; ``deobfuscated_signature`` is
     Socorro's signature rule on the retraced stack, set only when the same rule on the
@@ -387,7 +416,8 @@ def deobfuscate(data):
         return data
     try:
         task_id, retracer = retracer_for(data.get("product"), data.get("release_channel"),
-                                         data.get("build"), data.get("application_build_id"))
+                                         data.get("build"), data.get("application_build_id"),
+                                         download=download)
         if retracer is None:
             return data
         out = dict(data, r8_mapping_task=task_id)
@@ -408,13 +438,15 @@ def deobfuscate(data):
 
 def title_signature(signature, raw_crash=None, uuid=None, product=None):
     """The signature a bug TITLE shows: the deobfuscated one of this crash when there is
-    one, else *signature* (``cf_crash_signature`` always keeps Socorro's)."""
+    one, else *signature* (``cf_crash_signature`` always keeps Socorro's). Looked up with no
+    mapping download (a web preview has 30 s): the filer runs where the analysis just
+    retraced this crash, a cold web dyno shows Socorro's signature."""
     raw = raw_crash
     if raw is None and uuid and product in PRODUCTS and config.java_retrace():
         from . import inspector
 
         try:
-            raw = inspector.get_crash_data(uuid)
+            raw = inspector.get_crash_data(uuid, download=False)
         except Exception:
             logger.warning("r8: crash %s unreadable for the title", uuid, exc_info=True)
             raw = None

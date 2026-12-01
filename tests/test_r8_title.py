@@ -33,6 +33,14 @@ class TestTitle(unittest.TestCase):
                              SIGNATURE)
             get.assert_not_called()
 
+    def test_the_title_never_downloads(self):
+        # A web preview has 30 s: only a mapping already cached may serve the title.
+        raw = {"signature": SIGNATURE, "deobfuscated_signature": DEOBFUSCATED}
+        with mock.patch.object(inspector, "get_crash_data", return_value=raw) as get:
+            self.assertEqual(r8.title_signature(SIGNATURE, uuid="u", product="Fenix"),
+                             DEOBFUSCATED)
+        get.assert_called_once_with("u", download=False)
+
     def test_lookup_failure_keeps_the_signature(self):
         with mock.patch.object(inspector, "get_crash_data", side_effect=RuntimeError("x")):
             self.assertEqual(r8.title_signature(SIGNATURE, uuid="u", product="Fenix"),

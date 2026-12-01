@@ -7,6 +7,9 @@ mozilla.components.browser.engine.gecko.GeckoEngine -> a.b:
     1:4:void init():180:180 -> c
     5:8:void helper(int):12:12 -> d
     5:8:void init():182 -> d
+    9:10:void one(int):30:30 -> e
+    11:12:void two(java.lang.String):40:40 -> e
+    13:14:void three():50:52 -> f
 mozilla.components.browser.state.CreateEngineSessionMiddleware$$ExternalSyntheticOutline0 -> og4:
 # {"id":"sourceFile","fileName":"R8$$SyntheticClass"}
 # {"id":"com.android.tools.r8.synthesized"}
