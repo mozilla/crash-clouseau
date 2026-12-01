@@ -1,0 +1,19 @@
+# compiler: R8
+# compiler_version: 9.5.29
+# min_api: 26
+# {"id":"com.android.tools.r8.mapping","version":"2.2"}
+mozilla.components.browser.engine.gecko.GeckoEngine -> a.b:
+# {"id":"sourceFile","fileName":"GeckoEngine.kt"}
+    1:4:void init():180:180 -> c
+    5:8:void helper(int):12:12 -> d
+    5:8:void init():182 -> d
+mozilla.components.browser.state.CreateEngineSessionMiddleware$$ExternalSyntheticOutline0 -> og4:
+# {"id":"sourceFile","fileName":"R8$$SyntheticClass"}
+# {"id":"com.android.tools.r8.synthesized"}
+    1:8:void mozilla.components.browser.engine.gecko.GeckoEngine._init_$lambda$1():188:188 -> onShutdown
+org.mozilla.geckoview.GeckoRuntime$1 -> org.mozilla.geckoview.GeckoRuntime$1:
+# {"id":"sourceFile","fileName":"GeckoRuntime.java"}
+    25:33:void handleMessage(java.lang.String):347:347 -> handleMessage
+kotlinx.coroutines.CoroutinesInternalError -> pb4:
+# {"id":"sourceFile","fileName":"Exceptions.common.kt"}
+    1:5:void <init>(java.lang.String):23:23 -> <init>

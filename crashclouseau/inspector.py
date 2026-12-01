@@ -5,7 +5,7 @@
 from libmozdata import socorro
 from libmozdata.lando import LandoCommitMapAPI, LandoMissingCommit
 import re
-from . import config, java, tools, utils
+from . import config, java, r8, tools, utils
 from .logger import logger
 
 
@@ -56,9 +56,9 @@ def git2hg(git_hash):
 
 
 def get_crash_data(uuid):
-    """Get the crash data from Socorro"""
+    """Get the crash data from Socorro, Fenix Java stacks deobfuscated (``r8``)."""
     data = socorro.ProcessedCrash.get_processed(uuid)
-    return data[uuid]
+    return r8.deobfuscate(data[uuid])
 
 
 def get_crash(

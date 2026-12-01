@@ -335,7 +335,9 @@ def get_method_match_score():
 # no ``#l<line>`` anchors), true restores line-proximity scoring the day the per-build R8
 # mapping is consumed. ``packages`` are the FQCN prefixes that make a frame OURS -- the old
 # ``org.mozilla.`` literal rejected every ``mozilla.components.*`` frame of the example.
-_JAVA_DEFAULTS = {"trust_line_numbers": False, "packages": ["org.mozilla."]}
+# ``retrace`` is the kill switch of ``r8``: Fenix stacks rebuilt from the build's R8
+# ``mapping.txt`` (obfuscated since bug 2071819).
+_JAVA_DEFAULTS = {"trust_line_numbers": False, "retrace": True, "packages": ["org.mozilla."]}
 
 
 def get_java():
@@ -346,6 +348,10 @@ def get_java():
 
 def java_trust_line_numbers():
     return bool(get_java().get("trust_line_numbers", False))
+
+
+def java_retrace():
+    return bool(get_java().get("retrace", True))
 
 
 def java_packages():

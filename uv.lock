@@ -377,6 +377,7 @@ dependencies = [
     { name = "redis" },
     { name = "requests" },
     { name = "rq" },
+    { name = "rs-retrace" },
     { name = "six" },
     { name = "sqlalchemy" },
     { name = "validate-email" },
@@ -410,6 +411,7 @@ requires-dist = [
     { name = "redis", specifier = ">=8.0.0" },
     { name = "requests", specifier = ">=2.34.2" },
     { name = "rq", specifier = ">=2.9.1" },
+    { name = "rs-retrace", specifier = "==0.0.1" },
     { name = "six", specifier = ">=1.17.0" },
     { name = "sqlalchemy", specifier = ">=2.0.51" },
     { name = "validate-email", specifier = ">=1.3" },
@@ -1222,6 +1224,22 @@ dependencies = [
 sdist = { url = "https://files.pythonhosted.org/packages/bb/dd/386529e533eef3d67e51a430566ebb24382e664168a6612e2260b6b12243/rq-3.0.0.tar.gz", hash = "sha256:b41e39b3c36ec3faf9e2402c638a0b25fe18ebb93a1cb15193bc69694f054618", size = 803458, upload-time = "2026-10-28T15:32:57.123Z" }
 wheels = [
     { url = "https://files.pythonhosted.org/packages/4b/b7/bfba8789d38b7a797d4c177969d8c7eaf9dac7d2dcbda61f2ba50d17330c/rq-3.0.0-py3-none-any.whl", hash = "sha256:71b92cb7b2880e0d0ac2a462945e3f09243122f61465cec4238689d8ddf2abf4", size = 143521, upload-time = "2026-10-28T15:32:52.626Z" },
+]
+
+[[package]]
+name = "rs-retrace"
+version = "0.0.1"
+source = { registry = "https://pypi.org/simple" }
+sdist = { url = "https://files.pythonhosted.org/packages/3e/f0/66c11db8f9a05aa462973937f503ae6c6d56c779cac8e119682cb292b557/rs_retrace-0.0.1.tar.gz", hash = "sha256:0cdb2e2e2c82d26967680442657e1d6459cc2880eb32a7acba4ea67d326152f1", size = 59044, upload-time = "2026-12-01T20:18:53.853Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/de/2d/fd8698a66545b2e844e6b1990f7c0d2964b087ec5f731de7a772451da4cf/rs_retrace-0.0.1-cp310-abi3-macosx_10_12_x86_64.whl", hash = "sha256:4cf6f10a95e862841ec0614b1b9ed9fcd46aa0d433f6236a06e97d7b16837f23", size = 402573, upload-time = "2026-12-01T20:18:40.493Z" },
+    { url = "https://files.pythonhosted.org/packages/7a/9f/edd6bd2c16a762ff7c26ce80ee221323c02421eb42bf5be1e740bb2fcb0d/rs_retrace-0.0.1-cp310-abi3-macosx_11_0_arm64.whl", hash = "sha256:9fb6407e2303b282f173b2d9ddcf7e10ec122b274f3fb5501928993171f0cdf7", size = 398291, upload-time = "2026-12-01T20:18:42.17Z" },
+    { url = "https://files.pythonhosted.org/packages/94/5a/610245c34e0b69839b4a6e712bde18897a2aa4e042e7e2c481d40bb790a3/rs_retrace-0.0.1-cp310-abi3-manylinux_2_28_aarch64.whl", hash = "sha256:aec9d81fe9e97d914e864db865507e654906a4908ae14bf661c4ac47a7557f6c", size = 434134, upload-time = "2026-12-01T20:18:43.782Z" },
+    { url = "https://files.pythonhosted.org/packages/74/a0/f17d092cba5731de8fce513f6b35fecd8bab7132202f0e297a608f165ee9/rs_retrace-0.0.1-cp310-abi3-manylinux_2_28_x86_64.whl", hash = "sha256:d8f56d43045a2393468f3edb9502be663dde9490de9c7ed3b3e5d7a2a38fe9f6", size = 446763, upload-time = "2026-12-01T20:18:45.182Z" },
+    { url = "https://files.pythonhosted.org/packages/9e/5d/58d8e04a7bc481bcca6756a4bc3247f603712e60b1011a7e62797909e8e4/rs_retrace-0.0.1-cp310-abi3-musllinux_1_2_aarch64.whl", hash = "sha256:526cb2e428cd1a0ab4b812a74637710906a5daa2fa17212da7737bc1d13cd247", size = 503837, upload-time = "2026-12-01T20:18:46.601Z" },
+    { url = "https://files.pythonhosted.org/packages/2f/d9/3057587e7d5b9079c69d914ec199b6f10ceba8c634844b41718517ab60f9/rs_retrace-0.0.1-cp310-abi3-musllinux_1_2_x86_64.whl", hash = "sha256:8f18006227710d27c881de0706509869578ebc46fcd1f2b36f2407efa469ce00", size = 523620, upload-time = "2026-12-01T20:18:48.825Z" },
+    { url = "https://files.pythonhosted.org/packages/57/85/f2eaa69ef56be884dbcaf64a5d7c702cce163326b719882b15a1da1387af/rs_retrace-0.0.1-cp310-abi3-win_amd64.whl", hash = "sha256:3a88e85abb48d72e101023157fad5148838c696ee7b4a3d0a50a027aa1b6fd21", size = 289679, upload-time = "2026-12-01T20:18:51.01Z" },
+    { url = "https://files.pythonhosted.org/packages/5c/0a/d083c4f1e1efab85f0e40f27a6bd0db49aac43d40966cd06030766f2bc07/rs_retrace-0.0.1-cp310-abi3-win_arm64.whl", hash = "sha256:496bf0efad02c2eb760d87cb854b29ab72dbf3e06ba373681771d969ee8d24f5", size = 279138, upload-time = "2026-12-01T20:18:52.473Z" },
 ]
 
 [[package]]
