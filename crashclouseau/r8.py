@@ -400,13 +400,18 @@ def java_signature(text):
     return parts[0] if parts else None
 
 
-def java_exception_head(text):
-    """The exception part of Socorro's signature of *text*: the class, and the description
-    when the signature keeps it (``@<addr>``-normalised, dropped past 255 characters)."""
+def java_exception_head(text, original=None):
+    """The exception part of Socorro's signature: the class of *text*, and the description
+    Socorro's signature keeps (``@<addr>``-normalised, dropped past 255 characters). Socorro
+    decided that on the ORIGINAL trace: retraced names are longer and would push a kept
+    message over the limit, so with *original* the description is the one it kept there."""
     parts = _java_signature_parts(text)
     if not parts:
         return ""
     _, cls, desc = parts
+    if original is not None:
+        kept = _java_signature_parts(original)
+        desc = kept[2] if kept else ""
     return _join(": ", (cls, desc))
 
 

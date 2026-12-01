@@ -29,7 +29,7 @@ from unittest import mock
 os.environ.setdefault("DATABASE_URL", "sqlite://")
 os.environ.setdefault("REDIS_URL", "redis://localhost:6379/0")
 
-from crashclouseau import config, datacollector as dc, inspector  # noqa: E402
+from crashclouseau import config, datacollector as dc, inspector, r8  # noqa: E402
 from crashclouseau import models, sigtrend, utils  # noqa: E402
 
 BIDS = ["20260909040000", "20260910040000", "20260911040000", "20260912040000"]
@@ -304,6 +304,29 @@ class TestThePseudoProtoIsLineFree(unittest.TestCase):
         # ...and the unretraced spelling, the existing dossiers' hashes, is unchanged.
         self.assertEqual(dc.java_proto("java.lang.IllegalStateException: x\n" + frames),
                          "java | org.mozilla.fenix.Site.run(Site.kt)")
+
+    def test_the_message_is_kept_as_socorro_kept_it(self):
+        # Two ~205-character Socorro signatures, distinct by their message only; retraced, the
+        # longer method name would push both past 255 and drop the messages that split them.
+        frame = "\tat a.b.c(SourceFile:4)"
+        long_name = "\tat org.mozilla.fenix." + "VeryLong" * 8 + ".run(Site.kt:4)"
+        keys, unanchored = set(), set()
+        for message in ("first " * 25, "other " * 25):
+            original = "java.lang.IllegalStateException: " + message + "\n" + frame
+            self.assertLess(len(r8.java_signature(original)), 255)
+            retraced = "java.lang.IllegalStateException: " + message + "\n" + long_name
+            # Socorro's rule on the retraced text alone would drop the message.
+            self.assertNotIn(message.strip(), r8.java_signature(retraced))
+            keys.add(dc.java_proto(retraced, retraced=True, original=original))
+            unanchored.add(dc.java_proto(retraced, retraced=True))
+        self.assertEqual(len(keys), 2)
+        # Decided on the retraced text alone, the two would be one cluster.
+        self.assertEqual(len(unanchored), 1)
+        # A message Socorro itself dropped (its signature was too long) stays dropped.
+        message = "m" * 240
+        original = "java.lang.IllegalStateException: " + message + "\n" + frame
+        retraced = "java.lang.IllegalStateException: " + message + "\n" + long_name
+        self.assertNotIn(message, dc.java_proto(retraced, retraced=True, original=original))
 
     def test_nothing_parses_to_nothing(self):
         self.assertEqual(dc.java_proto(None), "")
