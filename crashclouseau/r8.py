@@ -31,8 +31,10 @@ MAPPING_ARTIFACT = "public/build/mapping.txt"
 CACHE_DIR = os.environ.get("CLOUSEAU_R8_CACHE", "") or os.path.join(
     tempfile.gettempdir(), "clouseau-r8")
 # ~17 MB per gzipped mapping on disk; ~86 MB per loaded Retracer in memory. One loaded: the
-# web dyno retraces too (a trigger scores its stack), and a reload from disk is ~1.5 s.
-DISK_MAX = 12
+# web dyno retraces too (a trigger scores its stack), and a reload from disk is ~1.5 s. The
+# disk keeps the builds a tick's Java clustering walks (`datacollector.get_uuids_java`, one
+# mapping per build), so they are not downloaded again every 20 minutes.
+DISK_MAX = int(os.environ.get("CLOUSEAU_R8_DISK_MAX") or 32)
 LOADED_MAX = 1
 # Mappings are 17 MB gzipped (221 MB plain): anything far above is not one.
 MAX_DOWNLOAD = 100 * 1024 * 1024
@@ -290,6 +292,17 @@ def _retrace_value(retracer, value):
         if key in value:
             new[key] = new_st.get(key, value[key])
     return new
+
+
+def retrace_text(retracer, text):
+    """*text* (a ``java_stack_trace``) retraced, or unchanged without a retracer or on error."""
+    if retracer is None or not text:
+        return text
+    try:
+        return retracer.retrace(text)
+    except Exception:
+        logger.warning("r8: a stack trace was not retraced", exc_info=True)
+        return text
 
 
 def retrace_exception(retracer, java_exception):

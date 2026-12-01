@@ -301,6 +301,24 @@ def _hits(*traces):
 class TestGetUuidsJava(unittest.TestCase):
     EXC = "javax.crypto.IllegalBlockSizeException"
 
+    def setUp(self):
+        # No R8 mapping (pre-obfuscation builds): shapes from Socorro's text as before.
+        self.retracer = self.enterContext(mock.patch.object(
+            dc.r8, "retracer_for", return_value=(None, None)))
+
+    def test_shapes_come_from_the_deobfuscated_stack(self):
+        # Two builds, two R8 spellings of one site: one shape once retraced.
+        class Retracer:
+            def retrace(self, text):
+                return text.replace("a.b.c(SourceFile", "org.mozilla.fenix.Site.run(Site.kt")
+
+        self.retracer.return_value = ("T", Retracer())
+        trace = "java.lang.IllegalStateException\n\tat a.b.c(SourceFile:4)"
+        signatures, _ = self._fetch(_hits(trace), cap=5)
+        proto = signatures[JAVA_RISING]["protos"][NEWEST][0]["proto"]
+        self.assertEqual(proto, "java | org.mozilla.fenix.Site.run(Site.kt)")
+        self.assertEqual(self.retracer.call_args.args, ("Fenix", "nightly", BIDS[-1]))
+
     def _fetch(self, hits, cap, installs=3, bids=(NEWEST,)):
         seen = []
 

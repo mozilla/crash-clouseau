@@ -12,7 +12,7 @@ from libmozdata.connection import Connection, Query
 import pytz
 import re
 import requests
-from . import config, models, onset, sigfamily, sigtrend, utils
+from . import config, models, onset, r8, sigfamily, sigtrend, utils
 from .logger import logger
 
 
@@ -958,14 +958,14 @@ def get_uuids_java(product, signatures, search_date, channel, cap):
     yields no frame is skipped; a pair left without a shape is removed (``drop_unresolved``)."""
     logger.info("Get uuids (java) for {}-{}: started.".format(product, channel))
 
-    def handler(bid, sgn, cap, json, data):
+    def handler(bid, sgn, cap, retracer, json, data):
         if json.get("errors"):
             logger.warning("SuperSearch errors on the java uuids of {} / {}: {}".format(
                 sgn, utils.get_buildid(bid), json["errors"]))
             return
         shapes = {}
         for hit in json["hits"]:
-            proto = java_proto(hit.get("java_stack_trace"))
+            proto = java_proto(r8.retrace_text(retracer, hit.get("java_stack_trace")))
             if not proto:
                 continue
             if proto in shapes:
@@ -992,6 +992,10 @@ def get_uuids_java(product, signatures, search_date, channel, cap):
 
     sgns_by_bids = utils.get_sgns_by_bids(signatures)
     for bid, all_signatures in sgns_by_bids.items():
+        # Shapes from the DEOBFUSCATED stack (`r8`, one mapping per build): R8 renames
+        # classes per build, and an obfuscated shape would neither name our frames nor match
+        # the same site on the next build (`proto_already_analyzed`).
+        _, retracer = r8.retracer_for(product, channel, utils.get_buildid(bid))
         queries = []
         for sgn in all_signatures:
             params = copy.deepcopy(base_params)
@@ -1001,7 +1005,7 @@ def get_uuids_java(product, signatures, search_date, channel, cap):
                 Query(
                     socorro.SuperSearch.URL,
                     params=params,
-                    handler=functools.partial(handler, bid, sgn, cap),
+                    handler=functools.partial(handler, bid, sgn, cap, retracer),
                     handlerdata=signatures,
                 )
             )
