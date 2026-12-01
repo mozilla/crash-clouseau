@@ -101,9 +101,11 @@ def get_crash_info(
     the single-worker web dyno, killed by the router at 30 s) can spend on it."""
     res = {}
     java_st = data.get("java_stack_trace")
+    # A stack retraced from its build's R8 mapping (`r8.deobfuscate`) has source lines.
+    r8_task = data.get("r8_mapping_task")
     jframes, files = java.inspect_java_stacktrace(
         java_st, chgset, java_exception=data.get("java_exception"), channel=channel,
-        locate_methods=source_reads,
+        locate_methods=source_reads, retraced=bool(r8_task),
     )
 
     if jframes and any(f["internal"] for f in jframes):
@@ -120,6 +122,7 @@ def get_crash_info(
                 "frames": jframes,
                 "hash": get_simplified_hash(jframes, java=True),
                 "offstack": not interesting,
+                "r8_task": r8_task,
             }
     else:
         # Prefer the native stack when no Java frame belongs to our packages.
@@ -129,6 +132,7 @@ def get_crash_info(
                     "frames": jframes,
                     "hash": get_simplified_hash(jframes, java=True),
                     "offstack": True,
+                    "r8_task": r8_task,
                 }
                 return res
             if jframes:

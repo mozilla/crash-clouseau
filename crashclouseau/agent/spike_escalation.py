@@ -73,9 +73,9 @@ from functools import cache
 from types import SimpleNamespace
 
 from crashclouseau import (
-    app, bugcomponents, bugzilla_apply, config, db, disclosure, models, net, pushlog, report_bug,
-    samesite, sensitive, sigage, sigfamily, sigtrend, spike_report, spikes, tools, utils, versionstep,
-    worker,
+    app, bugcomponents, bugzilla_apply, config, db, disclosure, models, net, pushlog, r8,
+    report_bug, samesite, sensitive, sigage, sigfamily, sigtrend, spike_report, spikes, tools,
+    utils, versionstep, worker,
 )
 from crashclouseau.logger import logger
 
@@ -1110,7 +1110,7 @@ def _frames_from_java_exception(raw):
     if not values:
         return []
     frames = ((values[-1] or {}).get("stacktrace") or {}).get("frames") or []
-    trusted = config.java_trust_line_numbers()
+    trusted = config.java_trust_line_numbers() or r8.retraced(raw)
     out = []
     for frame in frames[:50]:
         filename = (frame.get("filename") or "").strip()
@@ -1166,10 +1166,13 @@ def _minimal_seed(uuid, uuid_info, esc):
     except Exception as exc:
         logger.warning("spike: could not fetch the processed crash %s: %s", uuid, exc)
     stack, _info = models.CrashStack.get_by_uuid(uuid)
-    frames = (stack or {}).get("frames") or _frames_from_dump(raw)
+    stored = (stack or {}).get("frames")
+    frames = stored or _frames_from_dump(raw)
     frames = frames[: config.get_agent_max_seed_frames()]
     java = bool((uuid_info or {}).get("java")) or _is_java_report(raw)
-    line_numbers_trusted = (not java) or config.java_trust_line_numbers()
+    # Retraced lines are source lines: the stored stack's own flag, else the report's.
+    retraced = bool((_info or {}).get("r8_retraced")) if stored else r8.retraced(raw)
+    line_numbers_trusted = (not java) or config.java_trust_line_numbers() or retraced
     info = {"signature": esc.signature, "product": esc.product, "channel": esc.channel}
     node = (uuid_info or {}).get("node") or _build_revision(esc)
     seed = {

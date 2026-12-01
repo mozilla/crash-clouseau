@@ -147,12 +147,27 @@ _JAVA_SYSTEM_SECTION = (
     "/ `$$ExternalSyntheticLambda` frames are compiler artefacts, not source.\n\n"
 )
 
+# The same section for a stack retraced from the build's R8 mapping (`r8`, bug 2095548): names
+# and lines are the source's, so only the JVM tool hints remain.
+_JAVA_RETRACED_SYSTEM_SECTION = (
+    "## Java/Kotlin stacks (retraced from the build's R8 mapping)\n"
+    "This crash is a JVM (Java/Kotlin) stack from an R8-minified APK, rebuilt with that build's "
+    "own R8 `mapping.txt`: classes, methods and LINE NUMBERS are the source's at the build "
+    "revision, and a method R8 inlined into its caller is its own frame again. Read the lines "
+    "as you would a native stack's, revision-drift rule included.\n"
+    "- `field_layout` does not apply to JVM code. For `define` and the call-graph tools, pass "
+    "the `::`-joined fully-qualified name (`mozilla::components::lib::dataprotect::Keystore::"
+    "generateKey`); the dotted Socorro spelling is converted for you. A `$lambda$N` or "
+    "`$$ExternalSyntheticLambda` name is a lambda written in the enclosing method.\n\n"
+)
+
 
 # maxsize 8, not 1: the prompt is now per channel (nightly / beta / aurora / release), and a
 # cache of one would re-read and re-substitute on every alternation. Doubled by `java`, which
 # is the second key: an R8 stack gets the inverted drift rule (`_JAVA_SYSTEM_SECTION`).
-@functools.lru_cache(maxsize=16)
-def _system_prompt(channel: str | None = None, java: bool = False) -> str:
+@functools.lru_cache(maxsize=32)
+def _system_prompt(channel: str | None = None, java: bool = False,
+                   lines_trusted: bool = False) -> str:
     path = os.path.join(os.path.dirname(__file__), "prompts", "system.md")
     with open(path, "r") as handle:
         text = handle.read()
@@ -160,11 +175,11 @@ def _system_prompt(channel: str | None = None, java: bool = False) -> str:
         # In front of the section that follows revision drift, so the inversion sits right under
         # the rule it inverts. A missing anchor appends rather than drops the section: an R8
         # stack must never be triaged with the drift rule alone.
+        section = _JAVA_RETRACED_SYSTEM_SECTION if lines_trusted else _JAVA_SYSTEM_SECTION
         if _AFTER_DRIFT_HEADING in text:
-            text = text.replace(_AFTER_DRIFT_HEADING,
-                                _JAVA_SYSTEM_SECTION + _AFTER_DRIFT_HEADING, 1)
+            text = text.replace(_AFTER_DRIFT_HEADING, section + _AFTER_DRIFT_HEADING, 1)
         else:  # pragma: no cover - the anchor is pinned by a test
-            text = text.rstrip("\n") + "\n\n" + _JAVA_SYSTEM_SECTION.rstrip("\n") + "\n"
+            text = text.rstrip("\n") + "\n\n" + section.rstrip("\n") + "\n"
     if not channel or channel.lower() == "nightly":
         return text
     from crashclouseau.searchfox import repo_for_channel
@@ -2683,10 +2698,12 @@ def build_options(
     # adds the file+method rule to four of the five roles; a native crash renders both
     # byte-identically to before.
     java = bool(crash.get("java"))
+    # Retraced from the build's R8 mapping: source lines, only the JVM tool hints remain.
+    lines_trusted = java and bool(crash.get("line_numbers_trusted", False))
     kwargs = dict(
-        system_prompt=_system_prompt(channel, java),
+        system_prompt=_system_prompt(channel, java, lines_trusted),
         mcp_servers=mcp_servers,
-        agents=roles.build_roles(llm_cfg, channel=channel, java=java),
+        agents=roles.build_roles(llm_cfg, channel=channel, java=java, lines_trusted=lines_trusted),
         allowed_tools=allowed,
         # Request only subagent tools from the CLI's built-in set. The roles use MCP tools.
         tools=list(_RunTrace._SUBAGENT_TOOLS),

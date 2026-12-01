@@ -2335,6 +2335,42 @@ class Score(db.Model):
         return res
 
 
+class R8Stack(db.Model):
+    """A stored Java stack retraced from its build's R8 mapping (``r8``): its line numbers are
+    source lines, whatever ``java.trust_line_numbers`` says."""
+
+    __tablename__ = "r8_stacks"
+
+    uuidid = db.Column(db.Integer, db.ForeignKey("uuids.id", ondelete="CASCADE"),
+                       primary_key=True)
+    task = db.Column(db.String(32))
+
+    def __init__(self, uuidid, task):
+        self.uuidid = uuidid
+        self.task = task
+
+    @staticmethod
+    def set(uuidid, task):
+        """Record the mapping's build task for *uuidid*'s Java stack, or clear it (None)."""
+        row = db.session.get(R8Stack, uuidid)
+        if task and row is None:
+            db.session.add(R8Stack(uuidid, task))
+        elif task:
+            row.task = task
+        elif row is not None:
+            db.session.delete(row)
+
+    @staticmethod
+    def has(uuidid):
+        try:
+            return db.session.get(R8Stack, uuidid) is not None
+        except Exception:
+            # A DB without the table yet (`_ensure_tables` failed) reads as "not retraced".
+            logger.warning("Cannot read r8_stacks", exc_info=True)
+            db.session.rollback()
+            return False
+
+
 class CrashStack(db.Model):
     __tablename__ = "crashstack"
 
@@ -2390,6 +2426,8 @@ class CrashStack(db.Model):
     def put_frames(uuid, frames, java, commit=True, channel=None):
         css = []
         uuidid = UUID.get_id(uuid)
+        if java:
+            R8Stack.set(uuidid, frames.get("r8_task"))
         for frame in frames["frames"]:
             cs = CrashStack(
                 uuidid,
@@ -2488,8 +2526,11 @@ class CrashStack(db.Model):
         is_java = uuid_info["java"]
         # Derived at read time from the pref rather than stored, so flipping
         # `java.trust_line_numbers` re-labels history consistently. A native stack's lines are
-        # always trusted (the compiler-drift caveat is the prompt's, not this flag's).
-        line_trusted = (not is_java) or config.java_trust_line_numbers()
+        # always trusted (the compiler-drift caveat is the prompt's, not this flag's), and so
+        # are a Java stack's once retraced from its R8 mapping.
+        retraced = bool(is_java) and R8Stack.has(uuidid)
+        uuid_info["r8_retraced"] = retraced
+        line_trusted = (not is_java) or config.java_trust_line_numbers() or retraced
 
         iframes = (
             db.session.query(
@@ -4868,8 +4909,8 @@ def _prune_daily(model, days):
 
 
 _ADDED_TABLES = ("archetypes", "chandaily", "feedback", "hot_engine_audit", "impact",
-                 "onset_picks", "reviewnote", "selection", "sigdaily", "spike_escalations",
-                 "sweepmarks")
+                 "onset_picks", "r8_stacks", "reviewnote", "selection", "sigdaily",
+                 "spike_escalations", "sweepmarks")
 
 
 class SpikeEscalation(db.Model):

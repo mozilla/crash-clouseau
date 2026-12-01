@@ -300,7 +300,8 @@ def _locate_methods(frames, resolved, node, channel):
 
 
 def inspect_java_stacktrace(
-    st, node, get_full_path=None, java_exception=None, channel="nightly", locate_methods=True
+    st, node, get_full_path=None, java_exception=None, channel="nightly", locate_methods=True,
+    retraced=False,
 ):
     """``(frames, files)`` for a JVM crash: the frame dicts ``inspector.inspect_stacktrace``
     produces for a native stack (``original, filename, changesets, module, function, line,
@@ -315,10 +316,11 @@ def inspect_java_stacktrace(
     ``get_full_path`` defaults to ``models.File.get_full_path`` at CALL time (tests inject a
     stub or patch the model). ``locate_methods`` False skips the hg-edge source reads behind
     ``method_lines`` altogether (``_locate_methods``): the method rung is a refinement of the
-    score, and a caller answering a web request cannot afford up to 20 s of it."""
+    score, and a caller answering a web request cannot afford up to 20 s of it. ``retraced``
+    (the stack was rebuilt from the build's R8 mapping, ``r8``) makes the lines trusted."""
     if get_full_path is None:
         get_full_path = models.File.get_full_path
-    trusted = config.java_trust_line_numbers()
+    trusted = config.java_trust_line_numbers() or retraced
     frames, raw = _frames_from_exception(java_exception, node, trusted)
     if not frames:
         if not st:
@@ -338,7 +340,7 @@ def exception_chain(java_exception, get_full_path=None):
     if get_full_path is None:
         get_full_path = models.File.get_full_path
     chain, frames, raw = [], [], []
-    trusted = config.java_trust_line_numbers()
+    trusted = config.java_trust_line_numbers() or bool((java_exception or {}).get("r8_retraced"))
     for value in ((java_exception or {}).get("exception") or {}).get("values") or []:
         mine = []
         for f in (((value or {}).get("stacktrace") or {}).get("frames") or [])[:MAX_FRAMES]:

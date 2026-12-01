@@ -467,11 +467,18 @@ _JAVA_ROLE_NOTE = (
     "tools pass the `::`-joined fully-qualified name "
     "(`mozilla::components::lib::dataprotect::Keystore::generateKey`)."
 )
+# The note for a stack retraced from its build's R8 mapping (`r8`): the lines are source lines.
+_JAVA_RETRACED_ROLE_NOTE = (
+    " THIS IS A JAVA/KOTLIN STACK, retraced from its build's R8 mapping: its classes, methods "
+    "and line numbers are the source's; `field_layout` does not apply to JVM code; for "
+    "`define` and the `calls_*` tools pass the `::`-joined fully-qualified name "
+    "(`mozilla::components::lib::dataprotect::Keystore::generateKey`)."
+)
 _JAVA_ROLES = ("crash-interpreter", "patch-scout", "data-flow-tracer", "skeptic")
 
 
 def make_role(name: str, llm_cfg: dict | None = None, channel: str | None = None,
-              java: bool = False) -> AgentDefinition:
+              java: bool = False, lines_trusted: bool = False) -> AgentDefinition:
     """One subagent definition. ``channel`` re-renders the skeptic's compiled-out clause for a
     non-nightly crash (see ``_compiled_out_text``); every other role is channel-independent, and
     ``channel=None`` reproduces the nightly prompt byte-for-byte. ``java`` appends
@@ -491,7 +498,7 @@ def make_role(name: str, llm_cfg: dict | None = None, channel: str | None = None
     if java and name in _JAVA_ROLES:
         # Appended, like the compiled-out swap is targeted: the base prompt stays the readable
         # native one the guard tests read.
-        prompt = prompt + _JAVA_ROLE_NOTE
+        prompt = prompt + (_JAVA_RETRACED_ROLE_NOTE if lines_trusted else _JAVA_ROLE_NOTE)
     kwargs = dict(
         description=spec["description"],
         prompt=prompt,
@@ -508,5 +515,6 @@ def make_role(name: str, llm_cfg: dict | None = None, channel: str | None = None
 
 def build_roles(llm_cfg: dict | None = None,
                 channel: str | None = None,
-                java: bool = False) -> dict[str, AgentDefinition]:
-    return {name: make_role(name, llm_cfg, channel, java=java) for name in _ROLES}
+                java: bool = False, lines_trusted: bool = False) -> dict[str, AgentDefinition]:
+    return {name: make_role(name, llm_cfg, channel, java=java, lines_trusted=lines_trusted)
+            for name in _ROLES}

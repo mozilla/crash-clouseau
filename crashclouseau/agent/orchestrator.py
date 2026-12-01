@@ -662,7 +662,9 @@ def build_seed(uuid):
     # this flag instead of the frame. A native stack is always trusted here -- compiler drift
     # is the prompt's caveat, not this flag's.
     java = bool(uuid_info.get("java"))
-    line_numbers_trusted = (not java) or config.java_trust_line_numbers()
+    # ...or the stored stack was retraced from its build's R8 mapping (`r8`): source lines.
+    line_numbers_trusted = ((not java) or config.java_trust_line_numbers() or
+                            bool(uuid_info.get("r8_retraced")))
     stack_text = _stack_text(frames, line_numbers_trusted=line_numbers_trusted, java=java)
     channel = info.get("channel") or uuid_info.get("channel") or "nightly"
     # Read the rate BEFORE the candidate window is built, because it now decides how wide that

@@ -293,10 +293,17 @@ def _retrace_value(retracer, value):
 
 
 def retrace_exception(retracer, java_exception):
-    """Socorro's ``java_exception`` with every value retraced (order kept: cause first)."""
+    """Socorro's ``java_exception`` with every value retraced (order kept: cause first) and
+    ``r8_retraced`` set: its lines are source lines, including the frames R8 left alone
+    (framework and library code it never rewrote)."""
     values = ((java_exception or {}).get("exception") or {}).get("values") or []
     exc = dict(java_exception["exception"], values=[_retrace_value(retracer, v) for v in values])
-    return dict(java_exception, exception=exc)
+    return dict(java_exception, exception=exc, r8_retraced=True)
+
+
+def retraced(raw_crash):
+    """Whether this processed crash's Java stacks were retraced (``deobfuscate``)."""
+    return bool((raw_crash or {}).get("r8_mapping_task"))
 
 
 # ------------------------------------------------------------------ Socorro's signature
