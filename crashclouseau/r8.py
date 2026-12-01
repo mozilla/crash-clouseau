@@ -53,12 +53,17 @@ _MISSES = {}  # (channel, buildid) -> time of the miss
 
 
 class _Build(object):
-    """A build's ``build-apk-*`` task and the window its versionCode hour must fall in."""
+    """A build's ``build-apk-*`` task and the window its versionCode hour must fall in. ``end``
+    None is a status not read yet (``asked`` when it was last tried), never "no bound"."""
 
-    __slots__ = ("task", "pushed", "end")
+    __slots__ = ("task", "pushed", "end", "asked")
 
-    def __init__(self, task, pushed, end):
-        self.task, self.pushed, self.end = task, pushed, end
+    def __init__(self, task, pushed, end, asked=0.0):
+        self.task, self.pushed, self.end, self.asked = task, pushed, end, asked
+
+
+# How often a build whose end could not be read is asked again.
+END_RETRY = 60
 
 
 def version_code_hour(code):
@@ -95,26 +100,31 @@ def _resolve_build(channel, buildid):
         build = _get_json("{}/task/{}".format(tcindex.QUEUE, tid)) or {}
         if not (build.get("metadata") or {}).get("name", "").startswith("build-apk-"):
             continue
-        status = _get_json("{}/task/{}/status".format(tcindex.QUEUE, tid)) or {}
-        runs = (status.get("status") or {}).get("runs") or []
-        resolved = (runs[-1].get("resolved") if runs else None) or ""
-        end = datetime.fromisoformat(resolved.replace("Z", "+00:00")) if resolved else None
-        return _Build(tid, pushed, end)
+        return _Build(tid, pushed, _build_end(tid), time.time())
     return None
+
+
+def _build_end(task_id):
+    """When the build task's last run resolved, or None (not read, or not resolved)."""
+    status = _get_json("{}/task/{}/status".format(tcindex.QUEUE, task_id)) or {}
+    runs = (status.get("status") or {}).get("runs") or []
+    resolved = (runs[-1].get("resolved") if runs else None) or ""
+    return datetime.fromisoformat(resolved.replace("Z", "+00:00")) if resolved else None
 
 
 def _version_code_fits(build, version_code):
     """Whether a REPORT's versionCode hour is in its build's [push hour, build end]: the hour
     is gradle's, neither the push nor the build task's start (11-26: push 19:31, code 20:00,
-    build 22:03-22:12). No code, or no build end, is no evidence against the build."""
+    build 22:03-22:12). True with no code; False before the push; None when the end is not
+    known yet (the report is then not retraced: a wrong mapping is worse than none)."""
     hour = version_code_hour(version_code)
-    if hour is None or build.end is None:
+    if hour is None:
         return True
-    if build.pushed.replace(minute=0, second=0) <= hour <= build.end:
-        return True
-    logger.warning("r8: versionCode %s (%s) is not build task %s (%s-%s)", version_code,
-                   hour, build.task, build.pushed, build.end)
-    return False
+    if hour < build.pushed.replace(minute=0, second=0) or (build.end and hour > build.end):
+        logger.warning("r8: versionCode %s (%s) is not build task %s (%s-%s)", version_code,
+                       hour, build.task, build.pushed, build.end)
+        return False
+    return True if build.end else None
 
 
 def _copy(chunks, sink, deadline):
@@ -217,6 +227,9 @@ def retracer_for(product, channel, buildid, version_code=None, download=True):
                     _MISSES[key] = time.time()
                     return None, None
                 _BUILDS[key] = build
+            if build.end is None and download and time.time() - build.asked >= END_RETRY:
+                # A status that failed once is asked again, not trusted as "no bound".
+                build.end, build.asked = _build_end(build.task), time.time()
             if not _version_code_fits(build, version_code):
                 return None, None
             # A recent failed download of a resolved build: not retried every report.
@@ -360,8 +373,9 @@ def _join(sep, parts):
     return sep.join(p for p in parts if p)
 
 
-def java_signature(text):
-    """Socorro's ``JavaSignatureTool`` on a ``java_stack_trace`` text."""
+def _java_signature_parts(text):
+    """``(signature, exception class, description kept in it)`` per Socorro's
+    ``JavaSignatureTool``, or None for an empty text."""
     lines = [x.strip() for x in (text or "").splitlines()]
     if not lines:
         return None
@@ -376,8 +390,24 @@ def java_signature(text):
     else:
         sig = _join(": ", (cls, _join(" ", (desc, method))))
     if len(sig) > _SIGNATURE_MAX:
-        sig = ": ".join((cls, method))
-    return sig
+        sig, desc = ": ".join((cls, method)), ""
+    return sig, cls, desc
+
+
+def java_signature(text):
+    """Socorro's ``JavaSignatureTool`` on a ``java_stack_trace`` text."""
+    parts = _java_signature_parts(text)
+    return parts[0] if parts else None
+
+
+def java_exception_head(text):
+    """The exception part of Socorro's signature of *text*: the class, and the description
+    when the signature keeps it (``@<addr>``-normalised, dropped past 255 characters)."""
+    parts = _java_signature_parts(text)
+    if not parts:
+        return ""
+    _, cls, desc = parts
+    return _join(": ", (cls, desc))
 
 
 def java_exception_signature(java_exception):

@@ -1624,8 +1624,11 @@ def _cluster_dossiers(signatureid, protohash, channel, product=None):
         .filter(
             # A retraced Java shape is the same crash under each build's R8 signature; any
             # other shape is keyed on its signature as before.
+            # Against the SIBLING's hash (equal to *protohash* here): the enclosing query has
+            # `uuids` only as `sib`, so a `UUID.protohash` from the sweep would not correlate
+            # two levels up and the EXISTS would read "any uuid has an R8 shape".
             or_(sib.signatureid == signatureid,
-                db.select(R8Proto.protohash).where(R8Proto.protohash == protohash).exists()),
+                db.select(R8Proto.protohash).where(R8Proto.protohash == sib.protohash).exists()),
             sib.protohash == protohash,
             sib_build.channel == channel,
             *product_clause,

@@ -906,13 +906,14 @@ JAVA_PROTO_FALLBACK_FRAMES = 3
 
 
 def java_proto(stack_trace, retraced=False):
-    """A LINE-FREE pseudo proto-signature for a Java report: ``java | <exception class> |
-    pkg.Class.method(File.kt) | ...`` over the first ``JAVA_PROTO_FRAMES`` frames in our packages
+    """A LINE-FREE pseudo proto-signature for a Java report: ``java | pkg.Class.method(File.kt)
+    | ...`` over the first ``JAVA_PROTO_FRAMES`` frames in our packages
     (``config.is_java_package``), else the first ``JAVA_PROTO_FALLBACK_FRAMES`` frames of any
     package; ``""`` when no frame parses. A *retraced* stack (``r8``) is spelled
-    ``models.R8_PROTO_PREFIX`` instead: its shape is the same on every build, which is what lets
-    ``_cluster_dossiers`` close it across R8's per-build signatures; the exception class keeps
-    two exceptions thrown at one site apart.
+    ``r8 | <exception> | <frames>`` (``models.R8_PROTO_PREFIX``): the same on every build, so
+    ``_cluster_dossiers`` closes it across R8's per-build signatures, and the exception is the
+    one Socorro's signature carries (class and kept message), so it splits whatever that
+    signature splits. The ``java | `` spelling is unchanged: its hashes are the dossiers'.
 
     Line numbers are left out because R8 remaps them (``java.trust_line_numbers``): two reports
     of one exception site differ only in their remapped lines, and a shape carrying them would
@@ -927,14 +928,9 @@ def java_proto(stack_trace, retraced=False):
     cluster and two exception sites of one signature do not. The dead Fennec path used
     ``proto=""`` and hashed every Java report of a signature into ONE cluster forever."""
     ours, anyone = [], []
-    exception = ""
     for line in (stack_trace or "").splitlines():
         m = _JAVA_FRAME.match(line.strip())
         if not m:
-            # The header (`java.lang.X: message`) precedes the first frame.
-            if not anyone and not exception and line.strip() and not line.strip().startswith(
-                    ("at ", "<OR>")):
-                exception = line.strip().split(":", 1)[0].strip()
             continue
         frame = "{}({})".format(m.group(1), m.group(2))
         if len(anyone) < JAVA_PROTO_FALLBACK_FRAMES:
@@ -946,8 +942,10 @@ def java_proto(stack_trace, retraced=False):
     frames = ours or anyone
     if not frames:
         return ""
-    prefix = models.R8_PROTO_PREFIX if retraced else "java | "
-    return prefix + " | ".join(([exception] if exception else []) + frames)
+    if not retraced:
+        return "java | " + " | ".join(frames)
+    exception = r8.java_exception_head(stack_trace)
+    return models.R8_PROTO_PREFIX + " | ".join(([exception] if exception else []) + frames)
 
 
 def get_uuids_java(product, signatures, search_date, channel, cap):

@@ -11,6 +11,7 @@ import os
 os.environ.setdefault("DATABASE_URL", "sqlite://")
 
 import copy  # noqa: E402
+from datetime import datetime, timezone  # noqa: E402
 import unittest  # noqa: E402
 from pathlib import Path  # noqa: E402
 from unittest import mock  # noqa: E402
@@ -206,6 +207,27 @@ class TestBuildTask(unittest.TestCase):
                              (None, None))
             self.assertEqual(r8.retracer_for("Fenix", "nightly", self.BID, self.GOOD),
                              ("B", "R"))
+
+    def test_an_unknown_build_end_is_not_no_bound(self):
+        build = r8._Build("B", datetime(2026, 11, 19, 21, 19, 19, tzinfo=timezone.utc), None,
+                          asked=0)
+        r8._BUILDS[("nightly", self.BID)] = build
+        early = "2016197231"  # 2026-11-19 13:00, before the push: refused outright
+        with mock.patch.object(r8, "_build_end", return_value=None) as end:
+            self.assertEqual(r8.retracer_for("Fenix", "nightly", self.BID, early), (None, None))
+            # The end is asked again (throttled), and until known a coded report is refused...
+            self.assertEqual(r8.retracer_for("Fenix", "nightly", self.BID, self.OTHER),
+                             (None, None))
+            # ...while a report with no code (the clustering walk) still gets the mapping.
+            self.assertEqual(r8.retracer_for("Fenix", "nightly", self.BID), ("B", "R"))
+        self.assertEqual(end.call_count, 1)
+        build.asked = 0
+        with mock.patch.object(r8, "_build_end", return_value=datetime(
+                2026, 11, 19, 23, 13, tzinfo=timezone.utc)):
+            self.assertEqual(r8.retracer_for("Fenix", "nightly", self.BID, self.GOOD),
+                             ("B", "R"))
+            self.assertEqual(r8.retracer_for("Fenix", "nightly", self.BID, self.OTHER),
+                             (None, None))
 
     def test_misses_are_remembered(self):
         with mock.patch.object(r8, "_resolve_build", return_value=None) as resolve:

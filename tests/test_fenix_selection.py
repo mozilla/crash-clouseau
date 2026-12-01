@@ -259,9 +259,7 @@ class TestThePseudoProtoIsLineFree(unittest.TestCase):
 
     def test_our_frames_only_capped_at_six(self):
         proto = dc.java_proto(_trace("javax.crypto.IllegalBlockSizeException", _KEYSTORE))
-        # `java | <exception class> | <frames>`: the class keeps two exceptions at one site apart.
-        self.assertEqual(proto.split(" | ")[1], "javax.crypto.IllegalBlockSizeException")
-        frames = proto.split(" | ")[2:]
+        frames = proto.split(" | ")[1:]
         self.assertEqual(len(frames), dc.JAVA_PROTO_FRAMES)
         self.assertTrue(all(config.is_java_package(f) for f in frames), frames)
         self.assertEqual(frames[0],
@@ -272,7 +270,7 @@ class TestThePseudoProtoIsLineFree(unittest.TestCase):
 
     def test_no_frame_of_ours_falls_back_to_the_first_three_of_anyone(self):
         proto = dc.java_proto(_trace("java.lang.RuntimeException", _FRAMEWORK_ONLY))
-        self.assertEqual(proto.split(" | ")[2:], [
+        self.assertEqual(proto.split(" | ")[1:], [
             "android.app.servertransaction.PendingTransactionActions$StopInfo.run"
             "(PendingTransactionActions.java)",
             "android.os.Handler.handleCallback(Handler.java)",
@@ -287,9 +285,25 @@ class TestThePseudoProtoIsLineFree(unittest.TestCase):
              None),
         ]) + "\tat android.app.\n"          # Socorro truncates the column mid-frame
         self.assertEqual(dc.java_proto(trace), (
-            "java | java.lang.ArithmeticException | org.mozilla.fenix.debugsettings.crashtools."
-            "CrashToolsKt"
+            "java | org.mozilla.fenix.debugsettings.crashtools.CrashToolsKt"
             "$$ExternalSyntheticLambda4.invoke(R8$$SyntheticClass)"))
+
+    def test_the_retraced_key_carries_socorro_s_exception(self):
+        frames = "\tat org.mozilla.fenix.Site.run(Site.kt:4)"
+        plain = dc.java_proto("java.lang.IllegalStateException\n" + frames, retraced=True)
+        self.assertEqual(plain, "r8 | java.lang.IllegalStateException | "
+                                "org.mozilla.fenix.Site.run(Site.kt)")
+        # A message Socorro's signature keeps splits the shape too, normalised like Socorro.
+        a = dc.java_proto("java.lang.IllegalStateException: Fragment not attached @0123abcd\n"
+                          + frames, retraced=True)
+        b = dc.java_proto("java.lang.IllegalStateException: Fragment not attached @89abcdef\n"
+                          + frames, retraced=True)
+        self.assertEqual(a, b)
+        self.assertIn("Fragment not attached @<addr>", a)
+        self.assertNotEqual(a, plain)
+        # ...and the unretraced spelling, the existing dossiers' hashes, is unchanged.
+        self.assertEqual(dc.java_proto("java.lang.IllegalStateException: x\n" + frames),
+                         "java | org.mozilla.fenix.Site.run(Site.kt)")
 
     def test_nothing_parses_to_nothing(self):
         self.assertEqual(dc.java_proto(None), "")

@@ -65,6 +65,35 @@ class TestClusters(unittest.TestCase):
         self._pair("java | " + SHAPE)
         self.assertFalse(models.UUID.proto_already_analyzed("u1"))
 
+    def test_an_unrelated_r8_shape_leaves_native_clusters_alone(self):
+        # Two native crashes, one shape, two signatures: two clusters, as before -- in the
+        # direct gate AND in the sweep, whatever R8 shape exists elsewhere.
+        for name, sig, build in (("n0", "Native::A", self.builds[0]),
+                                 ("n1", "Native::B", self.builds[1])):
+            models.UUID.add(name, models.Signature.get_id(sig), "native | f | g", build.id)
+            models.UUID.set_analyzed(name, False)
+            models.CrashStack.put_frames(name, {"frames": [dict(
+                stackpos=0, original="hg:hg.mozilla.org/x:f.cpp:abc", module="xul",
+                filename="f.cpp", function="f", line=1, node="", internal=False,
+                changesets={})]}, False)
+        models.Dossier.upsert("n0", payload={"dossier": {}}, status="done")
+        models.UUID.add("j0", models.Signature.get_id("java.lang.X: at og4.a(SourceFile:1)"),
+                        models.R8_PROTO_PREFIX + SHAPE, self.builds[0].id)
+        db.session.commit()
+        self.assertFalse(models.UUID.proto_already_analyzed("n1"))
+        swept = [u for _, u, _ in models.UUID.untriaged(0, 0, 10 ** 9, 50)]
+        self.assertIn("n1", swept)
+
+    def test_the_sweep_closes_a_retraced_cluster(self):
+        self._pair(models.R8_PROTO_PREFIX + SHAPE)
+        for name in ("u0", "u1"):
+            models.UUID.set_analyzed(name, False)
+            models.CrashStack.put_frames(name, {"frames": [dict(
+                stackpos=0, original="at a.B.c(B.kt:1)", module="a.B", filename="",
+                function="c", line=1, node="", internal=True, changesets={})],
+                "r8_task": "T"}, True)
+        self.assertNotIn("u1", [u for _, u, _ in models.UUID.untriaged(0, 0, 10 ** 9, 50)])
+
     def test_the_tables_exist_on_a_long_lived_db(self):
         for name in ("r8_protos", "r8_stacks"):
             self.assertIn(name, models._ADDED_TABLES)
