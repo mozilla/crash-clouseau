@@ -17,7 +17,7 @@ the same spike.
 """
 import re
 
-from crashclouseau import config, report_bug, sigage, sigtrend, spikes, utils
+from crashclouseau import config, r8, report_bug, sigage, sigtrend, spikes, utils
 
 # Keep existing paragraphs.
 _PARAGRAPH_BREAK = re.compile(r"\n[ \t]*\n")
@@ -471,7 +471,10 @@ def build_spike_preview(brief, findings, *, product, component, person=None,
     # signature got loud, where the mark would be false. See `is_new_signature`.
     prefix = policy.get("summary_prefix") or "" if is_new_signature(brief) else ""
     return {
-        "title": bucket_title if bucket else report_bug.bug_title(signature, prefix=prefix),
+        # A Fenix Java crash is titled with its deobfuscated signature; `cf_crash_signature`
+        # keeps Socorro's (obfuscated, per build) one.
+        "title": bucket_title if bucket else report_bug.bug_title(
+            r8.title_signature(signature, raw_crash=brief.get("raw_crash")), prefix=prefix),
         "comment": build_spike_comment(
             brief, findings, details=details, stack=stack, person=person,
             author_display=author_display, link_regressor=link_regressor, grounded=grounded,
