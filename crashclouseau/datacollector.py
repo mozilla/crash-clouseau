@@ -905,49 +905,37 @@ JAVA_PROTO_FRAMES = 6
 JAVA_PROTO_FALLBACK_FRAMES = 3
 
 
-def java_proto(stack_trace, retraced=False, original=None):
-    """A LINE-FREE pseudo proto-signature for a Java report: ``java | pkg.Class.method(File.kt)
-    | ...`` over the first ``JAVA_PROTO_FRAMES`` frames in our packages
-    (``config.is_java_package``), else the first ``JAVA_PROTO_FALLBACK_FRAMES`` frames of any
-    package; ``""`` when no frame parses. A *retraced* stack (``r8``) is spelled
-    ``r8 | <exception> | <frames>`` (``models.R8_PROTO_PREFIX``): the same on every build, so
-    ``_cluster_dossiers`` closes it across R8's per-build signatures, and the exception is the
-    one Socorro's signature carries (class and kept message), so it splits whatever that
-    signature splits -- kept or dropped as Socorro did on the *original* trace. The ``java | ``
-    spelling is unchanged: its hashes are the dossiers'.
+def java_proto(stack_trace, *, retraced=None):
+    """Build a line-free Java proto from our first frames, or a few framework frames.
 
-    Line numbers are left out because R8 remaps them (``java.trust_line_numbers``): two reports
-    of one exception site differ only in their remapped lines, and a shape carrying them would
-    split one cluster per line. The frame set is capped for the same reason the native proto
-    is: deeper frames are the framework's, not the site's. Measured 2026-09-15 on Fenix nightly:
-    20 hits of ``java.lang.OutOfMemoryError: at java.util.Arrays.copyOf`` = 1 shape; 20 hits of
-    the ``IllegalBlockSizeException`` at ``AndroidKeyStoreCipherSpiBase.engineDoFinal`` = 2 raw
-    traces (one had more coroutine frames below ours) = 1 shape.
-
-    ``utils.hash(proto)`` is what ``UUID.add`` dedups on per build and what
-    ``proto_already_analyzed`` closes per channel, so identical shapes on two builds share one
-    cluster and two exception sites of one signature do not. The dead Fennec path used
-    ``proto=""`` and hashed every Java report of a signature into ONE cluster forever."""
+    With a retraced stack, use its frame and exception names and preserve the message
+    Socorro kept on the original trace. The ``r8 | `` prefix enables cross-signature
+    deduplication. Keep the existing ``java | `` format when no mapping is available."""
+    lines = (retraced or stack_trace or "").splitlines()
+    if not lines:
+        return ""
+    packages = config.java_packages()
     ours, anyone = [], []
-    for line in (stack_trace or "").splitlines():
+    for line in lines:
         m = _JAVA_FRAME.match(line.strip())
         if not m:
             continue
-        frame = "{}({})".format(m.group(1), m.group(2))
-        if len(anyone) < JAVA_PROTO_FALLBACK_FRAMES:
-            anyone.append(frame)
-        if config.is_java_package(m.group(1)):
-            ours.append(frame)
+        name, filename = m.groups()
+        if name.startswith(packages):
+            ours.append(f"{name}({filename})")
             if len(ours) == JAVA_PROTO_FRAMES:
                 break
+        elif len(anyone) < JAVA_PROTO_FALLBACK_FRAMES:
+            anyone.append(f"{name}({filename})")
     frames = ours or anyone
     if not frames:
         return ""
     if not retraced:
         return "java | " + " | ".join(frames)
-    # Socorro kept (or dropped) the message on the ORIGINAL trace (`original`).
-    exception = r8.java_exception_head(stack_trace, original)
-    return models.R8_PROTO_PREFIX + " | ".join(([exception] if exception else []) + frames)
+    exception = r8.java_exception_head(lines[0], stack_trace)
+    if exception:
+        frames.insert(0, exception)
+    return models.R8_PROTO_PREFIX + " | ".join(frames)
 
 
 def get_uuids_java(product, signatures, search_date, channel, cap):
@@ -975,9 +963,7 @@ def get_uuids_java(product, signatures, search_date, channel, cap):
         shapes = {}
         for hit in json["hits"]:
             text = hit.get("java_stack_trace")
-            retraced = r8.retrace_text(retracer, text)
-            proto = (java_proto(retraced, retraced=True, original=text) if retraced
-                     else java_proto(text))
+            proto = java_proto(text, retraced=r8.retrace_text(retracer, text))
             if not proto:
                 continue
             if proto in shapes:

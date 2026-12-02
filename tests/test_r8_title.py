@@ -12,18 +12,15 @@ import unittest  # noqa: E402
 from unittest import mock  # noqa: E402
 
 from crashclouseau import inspector, r8, spike_report  # noqa: E402
+from tests.r8 import DEOBFUSCATED, SIGNATURE  # noqa: E402
 
-SIGNATURE = "java.lang.RuntimeException: at og4.onShutdown(R8$$SyntheticClass:5)"
-DEOBFUSCATED = ("java.lang.RuntimeException: at mozilla.components.browser.engine.gecko."
-                "GeckoEngine._init_$lambda$1(GeckoEngine.kt:188)")
+RETRACED_CRASH = {"signature": SIGNATURE, "deobfuscated_signature": DEOBFUSCATED}
 
 
 class TestTitle(unittest.TestCase):
     def test_title_signature(self):
-        raw = {"signature": SIGNATURE, "deobfuscated_signature": DEOBFUSCATED}
-        self.assertEqual(r8.title_signature(SIGNATURE, raw_crash=raw), DEOBFUSCATED)
-        # The crash must be the one the signature is about.
-        self.assertEqual(r8.title_signature("other", raw_crash=raw), "other")
+        self.assertEqual(r8.title_signature(SIGNATURE, raw_crash=RETRACED_CRASH), DEOBFUSCATED)
+        self.assertEqual(r8.title_signature("other", raw_crash=RETRACED_CRASH), "other")
         self.assertEqual(r8.title_signature(SIGNATURE, raw_crash={"signature": SIGNATURE}),
                          SIGNATURE)
 
@@ -35,8 +32,7 @@ class TestTitle(unittest.TestCase):
 
     def test_the_title_never_downloads(self):
         # A web preview has 30 s: only a mapping already cached may serve the title.
-        raw = {"signature": SIGNATURE, "deobfuscated_signature": DEOBFUSCATED}
-        with mock.patch.object(inspector, "get_crash_data", return_value=raw) as get:
+        with mock.patch.object(inspector, "get_crash_data", return_value=RETRACED_CRASH) as get:
             self.assertEqual(r8.title_signature(SIGNATURE, uuid="u", product="Fenix"),
                              DEOBFUSCATED)
         get.assert_called_once_with("u", download=False)
@@ -49,7 +45,7 @@ class TestTitle(unittest.TestCase):
     def test_spike_preview(self):
         brief = {"signature": SIGNATURE, "channel": "nightly", "product": "Fenix",
                  "buildid": "20261119211919", "uuid": "u",
-                 "raw_crash": {"signature": SIGNATURE, "deobfuscated_signature": DEOBFUSCATED}}
+                 "raw_crash": RETRACED_CRASH}
         with mock.patch.object(spike_report, "build_spike_comment", return_value=""):
             p = spike_report.build_spike_preview(brief, None, product="Firefox for Android",
                                                  component="General")

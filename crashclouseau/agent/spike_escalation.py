@@ -1121,8 +1121,7 @@ def _frames_from_java_exception(raw):
         out.append({"stackpos": len(out), "filename": filename,
                     "function": ".".join(x for x in (module, function) if x),
                     "line": frame.get("lineno") or -1, "module": "", "node": "",
-                    "changesets": {}, "line_trusted": trusted and not frame.get("ambiguous"),
-                    "line_ambiguous": bool(trusted and frame.get("ambiguous"))})
+                    "changesets": {}, "line_trusted": trusted and not frame.get("ambiguous")})
     return out
 
 

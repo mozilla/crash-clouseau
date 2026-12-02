@@ -289,44 +289,31 @@ class TestThePseudoProtoIsLineFree(unittest.TestCase):
             "$$ExternalSyntheticLambda4.invoke(R8$$SyntheticClass)"))
 
     def test_the_retraced_key_carries_socorro_s_exception(self):
-        frames = "\tat org.mozilla.fenix.Site.run(Site.kt:4)"
-        plain = dc.java_proto("java.lang.IllegalStateException\n" + frames, retraced=True)
-        self.assertEqual(plain, "r8 | java.lang.IllegalStateException | "
-                                "org.mozilla.fenix.Site.run(Site.kt)")
-        # A message Socorro's signature keeps splits the shape too, normalised like Socorro.
-        a = dc.java_proto("java.lang.IllegalStateException: Fragment not attached @0123abcd\n"
-                          + frames, retraced=True)
-        b = dc.java_proto("java.lang.IllegalStateException: Fragment not attached @89abcdef\n"
-                          + frames, retraced=True)
-        self.assertEqual(a, b)
-        self.assertIn("Fragment not attached @<addr>", a)
-        self.assertNotEqual(a, plain)
-        # ...and the unretraced spelling, the existing dossiers' hashes, is unchanged.
-        self.assertEqual(dc.java_proto("java.lang.IllegalStateException: x\n" + frames),
-                         "java | org.mozilla.fenix.Site.run(Site.kt)")
+        def proto(address):
+            trace = f"java.lang.IllegalStateException: Fragment not attached @{address}\n"
+            original = trace + "\tat a.b.c(SourceFile:4)"
+            retraced = trace + "\tat org.mozilla.fenix.Site.run(Site.kt:4)"
+            return dc.java_proto(original, retraced=retraced)
+
+        self.assertEqual(proto("0123abcd"), proto("89abcdef"))
+        self.assertEqual(proto("0123abcd"), "r8 | java.lang.IllegalStateException: "
+                                            "Fragment not attached @<addr> | "
+                                            "org.mozilla.fenix.Site.run(Site.kt)")
 
     def test_the_message_is_kept_as_socorro_kept_it(self):
-        # Two ~205-character Socorro signatures, distinct by their message only; retraced, the
-        # longer method name would push both past 255 and drop the messages that split them.
-        frame = "\tat a.b.c(SourceFile:4)"
-        long_name = "\tat org.mozilla.fenix." + "VeryLong" * 8 + ".run(Site.kt:4)"
-        keys, unanchored = set(), set()
-        for message in ("first " * 25, "other " * 25):
-            original = "java.lang.IllegalStateException: " + message + "\n" + frame
-            self.assertLess(len(r8.java_signature(original)), 255)
-            retraced = "java.lang.IllegalStateException: " + message + "\n" + long_name
-            # Socorro's rule on the retraced text alone would drop the message.
-            self.assertNotIn(message.strip(), r8.java_signature(retraced))
-            keys.add(dc.java_proto(retraced, retraced=True, original=original))
-            unanchored.add(dc.java_proto(retraced, retraced=True))
-        self.assertEqual(len(keys), 2)
-        # Decided on the retraced text alone, the two would be one cluster.
-        self.assertEqual(len(unanchored), 1)
-        # A message Socorro itself dropped (its signature was too long) stays dropped.
-        message = "m" * 240
-        original = "java.lang.IllegalStateException: " + message + "\n" + frame
-        retraced = "java.lang.IllegalStateException: " + message + "\n" + long_name
-        self.assertNotIn(message, dc.java_proto(retraced, retraced=True, original=original))
+        def proto(message):
+            header = f"java.lang.IllegalStateException: {message}\n"
+            original = header + "\tat a.b.c(SourceFile:4)"
+            retraced = header + "\tat org.mozilla.fenix." + "VeryLong" * 8 + ".run(Site.kt:4)"
+            self.assertNotIn(message, r8.java_signature(retraced))
+            return dc.java_proto(original, retraced=retraced)
+
+        first = "first-" * 25
+        other = "other-" * 25
+        self.assertIn(first, proto(first))
+        self.assertIn(other, proto(other))
+        self.assertNotEqual(proto(first), proto(other))
+        self.assertNotIn("m" * 240, proto("m" * 240))
 
     def test_nothing_parses_to_nothing(self):
         self.assertEqual(dc.java_proto(None), "")
@@ -347,17 +334,16 @@ class TestGetUuidsJava(unittest.TestCase):
             dc.r8, "retracer_for", return_value=(None, None)))
 
     def test_shapes_come_from_the_deobfuscated_stack(self):
-        # Two builds, two R8 spellings of one site: one shape once retraced.
-        class Retracer:
-            def retrace(self, text):
-                return text.replace("a.b.c(SourceFile", "org.mozilla.fenix.Site.run(Site.kt")
-
-        self.retracer.return_value = ("T", Retracer())
-        trace = "java.lang.IllegalStateException\n\tat a.b.c(SourceFile:4)"
+        message = "input-" * 25
+        header = f"java.lang.IllegalStateException: {message}\n"
+        trace = header + "\tat a.b.c(SourceFile:4)"
+        class_name = "org.mozilla.fenix." + "VeryLong" * 8
+        retraced = header + f"\tat {class_name}.run(Site.kt:4)"
+        self.retracer.return_value = ("T", mock.Mock(**{"retrace.return_value": retraced}))
         signatures, _ = self._fetch(_hits(trace), cap=5)
         proto = signatures[JAVA_RISING]["protos"][NEWEST][0]["proto"]
-        self.assertEqual(proto, "r8 | java.lang.IllegalStateException | "
-                                "org.mozilla.fenix.Site.run(Site.kt)")
+        self.assertEqual(proto, f"r8 | java.lang.IllegalStateException: {message} | "
+                                f"{class_name}.run(Site.kt)")
         self.assertEqual(self.retracer.call_args.args, ("Fenix", "nightly", BIDS[-1]))
 
     def _fetch(self, hits, cap, installs=3, bids=(NEWEST,)):

@@ -131,6 +131,18 @@ def _int_line(value):
         return 0
 
 
+def _exception_location(frame):
+    return (frame.get("module") or "", frame.get("function") or "",
+            frame.get("filename") or "", frame.get("lineno"))
+
+
+def _exception_frame(location, stackpos, node, trusted):
+    module, function, filename, lineno = location
+    position = "" if lineno is None else f":{lineno}"
+    original = f"at {module}.{function}({filename}{position})"
+    return _frame(module, function, _int_line(lineno), original, stackpos, node, trusted)
+
+
 def _frames_from_exception(java_exception, node, trusted):
     """Frames + their raw filenames from Socorro's structured ``java_exception`` in the order
     the module docstring describes (outer exception first, then the causes, deduplicated),
@@ -142,27 +154,17 @@ def _frames_from_exception(java_exception, node, trusted):
         for f in ((value or {}).get("stacktrace") or {}).get("frames") or []:
             if len(frames) >= MAX_FRAMES:
                 return frames, raw
-            module = f.get("module") or ""
-            function = f.get("function") or ""
-            filename = f.get("filename") or ""
-            lineno = f.get("lineno")
-            key = (module, function, filename, lineno)
+            location = _exception_location(f)
             # The outer exception (i == 0) is kept VERBATIM -- its stackpos must mirror the
             # text, and a frame repeated at different depths (`SynchronizedLazyImpl.getValue`
             # three times on 3c426d92) is real recursion, not duplication. Only a cause's
             # frames are deduplicated, against everything already kept.
-            if i and key in seen:
+            if i and location in seen:
                 continue
-            seen.add(key)
-            original = "at {}.{}({}{})".format(
-                module, function, filename, ":{}".format(lineno) if lineno is not None else ""
-            )
-            # A frame the R8 mapping left ambiguous (`r8`: several candidates) is not a line.
-            frames.append(
-                _frame(module, function, _int_line(lineno), original, len(frames), node,
-                       trusted and not f.get("ambiguous"))
-            )
-            raw.append(filename)
+            seen.add(location)
+            frames.append(_exception_frame(location, len(frames), node,
+                                           trusted and not f.get("ambiguous")))
+            raw.append(location[2])
     return frames, raw
 
 
@@ -336,9 +338,10 @@ def inspect_java_stacktrace(
     files, resolved = _resolve_files(frames, raw, get_full_path)
     # Only frames whose line cannot be used need their method span: all of them, or a
     # retraced stack's ambiguous ones.
-    untrusted = [f for f in frames if not f["line_trusted"]]
-    if locate_methods and untrusted:
-        _locate_methods(untrusted, resolved, node, channel)
+    if locate_methods:
+        untrusted = [f for f in frames if not f["line_trusted"]]
+        if untrusted:
+            _locate_methods(untrusted, resolved, node, channel)
     return frames, files
 
 
@@ -354,13 +357,10 @@ def exception_chain(java_exception, get_full_path=None):
     for value in ((java_exception or {}).get("exception") or {}).get("values") or []:
         mine = []
         for f in (((value or {}).get("stacktrace") or {}).get("frames") or [])[:MAX_FRAMES]:
-            module, function = f.get("module") or "", f.get("function") or ""
-            lineno = f.get("lineno")
-            original = "at {}.{}({}{})".format(module, function, f.get("filename") or "",
-                                               "" if lineno is None else ":{}".format(lineno))
-            mine.append(_frame(module, function, _int_line(lineno), original, len(mine), "",
-                               trusted and not f.get("ambiguous")))
-            raw.append(f.get("filename") or "")
+            location = _exception_location(f)
+            mine.append(_exception_frame(location, len(mine), "",
+                                         trusted and not f.get("ambiguous")))
+            raw.append(location[2])
         frames.extend(mine)
         chain.append(mine)
     _resolve_files(frames, raw, cache(get_full_path))

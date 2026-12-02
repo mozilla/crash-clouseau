@@ -128,6 +128,11 @@ _AFTER_DRIFT_HEADING = "## Weighing candidates (be smart, not too smart)"
 # (`FxaAccountManager.kt:3`). Read with the drift rule, a model would see the mismatch as
 # EXPECTED and go on citing the line; read with nothing, it would blame the comment. So it is
 # told, in the same section, that the file and method are the evidence and the line is not.
+_JAVA_TOOL_NOTE = (
+    "- `field_layout` does not apply to JVM code. For `define` and the call-graph tools, pass "
+    "the `::`-joined fully-qualified name (`mozilla::components::lib::dataprotect::Keystore::"
+    "generateKey`); the dotted Socorro spelling is converted for you"
+)
 _JAVA_SYSTEM_SECTION = (
     "## Java/Kotlin stacks (R8-remapped line numbers)\n"
     "This crash is a JVM (Java/Kotlin) stack from an R8-minified APK, and the LINE NUMBERS on "
@@ -140,31 +145,21 @@ _JAVA_SYSTEM_SECTION = (
     "reported line is not evidence of anything.\n"
     "- Never cite, blame or reason from a frame's line number; do not compare it with tip or "
     "with a diff hunk. `mcp__history__blame` on the reported line names whoever wrote that "
-    "unrelated line.\n"
-    "- `field_layout` does not apply to JVM code. For `define` and the call-graph tools, pass "
-    "the `::`-joined fully-qualified name (`mozilla::components::lib::dataprotect::Keystore::"
-    "generateKey`); the dotted Socorro spelling is converted for you, and `R8$$SyntheticClass` "
+    "unrelated line.\n" + _JAVA_TOOL_NOTE + ", and `R8$$SyntheticClass` "
     "/ `$$ExternalSyntheticLambda` frames are compiler artefacts, not source.\n\n"
 )
 
-# The same section for a stack retraced from the build's R8 mapping (`r8`, bug 2095548): names
-# and lines are the source's, so only the JVM tool hints remain.
 _JAVA_RETRACED_SYSTEM_SECTION = (
     "## Java/Kotlin stacks (retraced from the build's R8 mapping)\n"
     "This crash is a JVM (Java/Kotlin) stack from an R8-minified APK, rebuilt with that build's "
     "own R8 `mapping.txt`: classes, methods and LINE NUMBERS are the source's at the build "
     "revision, and a method R8 inlined into its caller is its own frame again. Read the lines "
-    "as you would a native stack's, revision-drift rule included.\n"
-    "- `field_layout` does not apply to JVM code. For `define` and the call-graph tools, pass "
-    "the `::`-joined fully-qualified name (`mozilla::components::lib::dataprotect::Keystore::"
-    "generateKey`); the dotted Socorro spelling is converted for you. A `$lambda$N` or "
+    "as you would a native stack's, revision-drift rule included.\n" + _JAVA_TOOL_NOTE + ". A `$lambda$N` or "
     "`$$ExternalSyntheticLambda` name is a lambda written in the enclosing method.\n\n"
 )
 
 
-# maxsize 8, not 1: the prompt is now per channel (nightly / beta / aurora / release), and a
-# cache of one would re-read and re-substitute on every alternation. Doubled by `java`, which
-# is the second key: an R8 stack gets the inverted drift rule (`_JAVA_SYSTEM_SECTION`).
+# Keep the channel and stack variants in memory across runs.
 @functools.lru_cache(maxsize=32)
 def _system_prompt(channel: str | None = None, java: bool = False,
                    lines_trusted: bool = False) -> str:

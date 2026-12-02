@@ -460,19 +460,19 @@ def role_names() -> list[str]:
 # R8-remapped stack breaks (2026-09-15 example: the reported lines named a KDoc comment and a
 # licence header). The call-graph explorer gets nothing: it already asks for fully-qualified
 # symbols and `searchfox._clean_symbol` converts the dotted spelling for it.
+_JAVA_ROLE_TOOLS = (
+    "`field_layout` does not apply to JVM code; for `define` and the `calls_*` tools pass the "
+    "`::`-joined fully-qualified name "
+    "(`mozilla::components::lib::dataprotect::Keystore::generateKey`)."
+)
 _JAVA_ROLE_NOTE = (
     " THIS IS A JAVA/KOTLIN STACK: its line numbers are R8-remapped and UNRELIABLE, so match a "
     "change to a frame by FILE and METHOD, never by line -- do not cite, blame or compare a "
-    "frame's line; `field_layout` does not apply to JVM code; for `define` and the `calls_*` "
-    "tools pass the `::`-joined fully-qualified name "
-    "(`mozilla::components::lib::dataprotect::Keystore::generateKey`)."
+    "frame's line; " + _JAVA_ROLE_TOOLS
 )
-# The note for a stack retraced from its build's R8 mapping (`r8`): the lines are source lines.
 _JAVA_RETRACED_ROLE_NOTE = (
     " THIS IS A JAVA/KOTLIN STACK, retraced from its build's R8 mapping: its classes, methods "
-    "and line numbers are the source's; `field_layout` does not apply to JVM code; for "
-    "`define` and the `calls_*` tools pass the `::`-joined fully-qualified name "
-    "(`mozilla::components::lib::dataprotect::Keystore::generateKey`)."
+    "and line numbers are the source's; " + _JAVA_ROLE_TOOLS
 )
 _JAVA_ROLES = ("crash-interpreter", "patch-scout", "data-flow-tracer", "skeptic")
 

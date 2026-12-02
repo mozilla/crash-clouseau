@@ -215,8 +215,7 @@ def _stack_text(frames, line_numbers_trusted=True, java=False):
         return fn
 
     def line(f):
-        # A retraced stack's frame the R8 mapping left ambiguous (`line_ambiguous`).
-        if not line_numbers_trusted or f.get("line_ambiguous"):
+        if not line_numbers_trusted or (java and f.get("line_trusted") is False):
             why = "R8-remapped" if not line_numbers_trusted else "ambiguous in the R8 mapping"
             return "#{} {}  {}  (reported line {}: {}, unreliable)".format(
                 f.get("stackpos"), name(f), f.get("filename"), f.get("line"), why
@@ -665,8 +664,7 @@ def build_seed(uuid):
     # is the prompt's caveat, not this flag's.
     java = bool(uuid_info.get("java"))
     # ...or the stored stack was retraced from its build's R8 mapping (`r8`): source lines.
-    retraced = bool(uuid_info.get("r8_retraced"))
-    line_numbers_trusted = (not java) or config.java_trust_line_numbers() or retraced
+    line_numbers_trusted = not java or bool(uuid_info.get("r8_retraced")) or config.java_trust_line_numbers()
     stack_text = _stack_text(frames, line_numbers_trusted=line_numbers_trusted, java=java)
     channel = info.get("channel") or uuid_info.get("channel") or "nightly"
     # Read the rate BEFORE the candidate window is built, because it now decides how wide that

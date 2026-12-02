@@ -11,19 +11,22 @@ import os
 os.environ.setdefault("DATABASE_URL", "sqlite://")
 
 import copy  # noqa: E402
+from contextlib import nullcontext  # noqa: E402
 from datetime import datetime, timezone  # noqa: E402
-import unittest  # noqa: E402
+import gzip  # noqa: E402
+from io import BytesIO  # noqa: E402
 from pathlib import Path  # noqa: E402
+from tempfile import TemporaryDirectory  # noqa: E402
+from types import SimpleNamespace  # noqa: E402
+import unittest  # noqa: E402
 from unittest import mock  # noqa: E402
 
 import rs_retrace  # noqa: E402
+from urllib3.exceptions import ProtocolError  # noqa: E402
 
 from crashclouseau import config, inspector, r8  # noqa: E402
+from tests.r8 import DEOBFUSCATED, MAPPING, SIGNATURE, exception_value, frame, java_exception  # noqa: E402
 
-MAPPING = Path(__file__).parent / "r8" / "mapping.txt"
-SIGNATURE = "java.lang.RuntimeException: at og4.onShutdown(R8$$SyntheticClass:5)"
-DEOBFUSCATED = ("java.lang.RuntimeException: at mozilla.components.browser.engine.gecko."
-                "GeckoEngine._init_$lambda$1(GeckoEngine.kt:188)")
 TEXT = "\n".join([
     "java.lang.RuntimeException",
     "\tat og4.onShutdown(R8$$SyntheticClass:5)",
@@ -31,8 +34,7 @@ TEXT = "\n".join([
     "\tat a.b.d(SourceFile:6)",
     "\tat java.lang.reflect.Method.invoke(Native Method)",
 ])
-NATIVE = {"module": "java.lang.reflect.Method", "function": "invoke", "in_app": False,
-          "lineno": -2, "filename": "Method.java"}
+NATIVE = frame("java.lang.reflect.Method", "invoke", "Method.java", -2, in_app=False)
 
 
 def _crash(**kw):
@@ -42,31 +44,28 @@ def _crash(**kw):
         "release_channel": "nightly", "build": "20261119211919",
         "application_build_id": "2016197311", "signature": SIGNATURE,
         "java_stack_trace": TEXT,
-        "java_exception": {"exception": {"values": [
-            {"stacktrace": {"module": "", "type": "pb4", "frames": [
-                {"module": "pb4", "function": "<init>", "lineno": 2, "filename": "SourceFile"}]}},
-            {"stacktrace": {"module": "java.lang", "type": "RuntimeException", "frames": [
-                {"module": "og4", "function": "onShutdown", "lineno": 5,
-                 "filename": "R8$$SyntheticClass", "in_app": True},
-                {"module": "org.mozilla.geckoview.GeckoRuntime$1", "function": "handleMessage",
-                 "lineno": 31, "filename": "GeckoRuntime.java", "in_app": True},
-                {"module": "a.b", "function": "d", "lineno": 6, "filename": "SourceFile"},
+        "java_exception": java_exception(
+            exception_value("pb4", frame("pb4", "<init>", "SourceFile", 2)),
+            exception_value(
+                "java.lang.RuntimeException",
+                frame("og4", "onShutdown", "R8$$SyntheticClass", 5, in_app=True),
+                frame("org.mozilla.geckoview.GeckoRuntime$1", "handleMessage", "GeckoRuntime.java",
+                      31, in_app=True),
+                frame("a.b", "d", "SourceFile", 6),
                 dict(NATIVE),
-            ]}},
-        ]}},
+            ),
+        ),
     }
     data.update(kw)
     return data
 
 
-class _WithMapping(unittest.TestCase):
+class TestDeobfuscate(unittest.TestCase):
     def setUp(self):
         self.retracer = rs_retrace.Retracer(MAPPING)
         self.lookup = self.enterContext(mock.patch.object(
             r8, "retracer_for", return_value=("AhEev77iQBWW5ZPK0uszeA", self.retracer)))
 
-
-class TestDeobfuscate(_WithMapping):
     def test_text_and_signature(self):
         out = r8.deobfuscate(_crash())
         self.assertEqual(out["java_stack_trace"].splitlines()[1],
@@ -129,8 +128,7 @@ class TestDeobfuscate(_WithMapping):
 
     def test_empty_function_frames(self):
         # `CrashReporterUnableToRestoreException`: `cls.meth` in `module`, no `function`.
-        exc = {"exception": {"values": [{"stacktrace": {"module": "", "type": "X", "frames": [
-            {"module": "a.b.d", "function": "", "lineno": 6, "filename": "SourceFile"}]}}]}}
+        exc = java_exception(exception_value("X", frame("a.b.d", "", "SourceFile", 6)))
         frames = r8.retrace_exception(self.retracer, exc)["exception"]["values"][0][
             "stacktrace"]["frames"]
         self.assertEqual([f["function"] for f in frames], ["helper", "init"])
@@ -164,13 +162,16 @@ class TestBuildTask(unittest.TestCase):
     BUILD = {"metadata": {"name": "build-apk-fenix-nightly"}}
     STATUS = {"status": {"runs": [{"resolved": "2026-11-19T23:13:00.000Z"}]}}
     BID = "20261119211919"
+    PUSHED = datetime(2026, 11, 19, 21, 19, 19, tzinfo=timezone.utc)
+    END = datetime(2026, 11, 19, 23, 13, tzinfo=timezone.utc)
     GOOD, OTHER = "2016197311", "2016198631"  # 11-19 23:00 / 11-26 20:00
 
     def setUp(self):
-        self.enterContext(mock.patch.dict(r8._BUILDS, clear=True))
-        self.enterContext(mock.patch.dict(r8._MISSES, clear=True))
-        self.enterContext(mock.patch.dict(r8._LOADED, clear=True))
+        self.enterContext(mock.patch.multiple(r8, _BUILDS={}, _MISSES={}))
         self.load = self.enterContext(mock.patch.object(r8, "_load", return_value="R"))
+
+    def _lookup(self, version=None, *, download=True):
+        return r8.retracer_for("Fenix", "nightly", self.BID, version, download=download)
 
     def _json(self, url):
         if url.endswith("/status"):
@@ -183,74 +184,57 @@ class TestBuildTask(unittest.TestCase):
 
     def test_resolve_build(self):
         leaf, get = self._resolving()
-        with leaf as leaf, get:
+        with leaf as index, get:
             build = r8._resolve_build("nightly", self.BID)
-        self.assertEqual((build.task, str(build.end)), ("B", "2026-11-19 23:13:00+00:00"))
-        self.assertEqual(leaf.call_args[0][3], "fenix-nightly")
-        self.assertTrue(r8._version_code_fits(build, self.GOOD))
-        self.assertFalse(r8._version_code_fits(build, self.OTHER))
-        self.assertTrue(r8._version_code_fits(build, None))
+        self.assertEqual((build.task, build.pushed, build.end), ("B", self.PUSHED, self.END))
+        self.assertEqual(index.call_args.args[3], "fenix-nightly")
 
-    def test_a_report_cannot_warm_or_poison_the_build(self):
+    def test_a_cached_mapping_still_requires_version_validation(self):
         leaf, get = self._resolving()
         with leaf, get:
-            # No versionCode first (the clustering path), then a mismatching report: refused.
-            self.assertEqual(r8.retracer_for("Fenix", "nightly", self.BID), ("B", "R"))
-            self.assertEqual(r8.retracer_for("Fenix", "nightly", self.BID, self.OTHER),
-                             (None, None))
-            # ...and the mismatch cost nothing to the next valid report.
-            self.assertEqual(r8.retracer_for("Fenix", "nightly", self.BID, self.GOOD),
-                             ("B", "R"))
-        r8._BUILDS.clear()
+            self.assertEqual(self._lookup(), ("B", "R"))
+            self.assertEqual(self._lookup(self.OTHER), (None, None))
+
+    def test_a_mismatch_does_not_cache_a_miss(self):
+        leaf, get = self._resolving()
         with leaf, get:
-            self.assertEqual(r8.retracer_for("Fenix", "nightly", self.BID, self.OTHER),
-                             (None, None))
-            self.assertEqual(r8.retracer_for("Fenix", "nightly", self.BID, self.GOOD),
-                             ("B", "R"))
+            self.assertEqual(self._lookup(self.OTHER), (None, None))
+            self.assertEqual(self._lookup(self.GOOD), ("B", "R"))
 
     def test_an_unknown_build_end_is_not_no_bound(self):
-        build = r8._Build("B", datetime(2026, 11, 19, 21, 19, 19, tzinfo=timezone.utc), None,
-                          asked=0)
-        r8._BUILDS[("nightly", self.BID)] = build
+        r8._BUILDS[("nightly", self.BID)] = r8._Build("B", self.PUSHED)
         early = "2016197231"  # 2026-11-19 13:00, before the push: refused outright
-        with mock.patch.object(r8, "_build_end", return_value=None) as end:
-            self.assertEqual(r8.retracer_for("Fenix", "nightly", self.BID, early), (None, None))
-            # The end is asked again (throttled), and until known a coded report is refused...
-            self.assertEqual(r8.retracer_for("Fenix", "nightly", self.BID, self.OTHER),
-                             (None, None))
-            # ...while a report with no code (the clustering walk) still gets the mapping.
-            self.assertEqual(r8.retracer_for("Fenix", "nightly", self.BID), ("B", "R"))
-        self.assertEqual(end.call_count, 1)
-        build.asked = 0
-        with mock.patch.object(r8, "_build_end", return_value=datetime(
-                2026, 11, 19, 23, 13, tzinfo=timezone.utc)):
-            self.assertEqual(r8.retracer_for("Fenix", "nightly", self.BID, self.GOOD),
-                             ("B", "R"))
-            self.assertEqual(r8.retracer_for("Fenix", "nightly", self.BID, self.OTHER),
-                             (None, None))
+        with mock.patch.object(r8.time, "monotonic", return_value=0) as clock, \
+                mock.patch.object(r8, "_build_end", side_effect=[None, self.END]) as end:
+            self.assertEqual(self._lookup(early), (None, None))
+            end.assert_not_called()
+            self.assertEqual(self._lookup(self.GOOD), (None, None))
+            self.assertEqual(self._lookup(self.OTHER), (None, None))
+            self.assertEqual(self._lookup(), ("B", "R"))
+            end.assert_called_once_with("B")
+            clock.return_value += r8.END_RETRY
+            self.assertEqual(self._lookup(self.GOOD), ("B", "R"))
+            self.assertEqual(self._lookup(self.OTHER), (None, None))
 
     def test_misses_are_remembered(self):
         with mock.patch.object(r8, "_resolve_build", return_value=None) as resolve:
-            for _ in range(2):
-                self.assertEqual(r8.retracer_for("Fenix", "nightly", self.BID), (None, None))
+            self.assertEqual(self._lookup(), (None, None))
+            self.assertEqual(self._lookup(), (None, None))
         self.assertEqual(resolve.call_count, 1)
 
     def test_a_failure_never_escapes(self):
         with mock.patch.object(r8, "_resolve_build", side_effect=RuntimeError("index down")):
-            self.assertEqual(r8.retracer_for("Fenix", "nightly", self.BID), (None, None))
+            self.assertEqual(self._lookup(), (None, None))
         self.load.side_effect = RuntimeError("disk full")
-        r8._MISSES.clear()
-        r8._BUILDS[("nightly", self.BID)] = r8._Build("B", None, None)
-        self.assertEqual(r8.retracer_for("Fenix", "nightly", self.BID), (None, None))
+        r8._BUILDS[("nightly", self.BID)] = r8._Build("B", self.PUSHED)
+        self.assertEqual(self._lookup(), (None, None))
 
     def test_no_download_makes_no_network_call(self):
         with mock.patch.object(r8, "_resolve_build") as resolve:
-            self.assertEqual(r8.retracer_for("Fenix", "nightly", self.BID, download=False),
-                             (None, None))
+            self.assertEqual(self._lookup(download=False), (None, None))
         resolve.assert_not_called()
-        r8._BUILDS[("nightly", self.BID)] = r8._Build("B", None, None)
-        self.assertEqual(r8.retracer_for("Fenix", "nightly", self.BID, download=False),
-                         ("B", "R"))
+        r8._BUILDS[("nightly", self.BID)] = r8._Build("B", self.PUSHED, self.END)
+        self.assertEqual(self._lookup(self.GOOD, download=False), ("B", "R"))
         self.load.assert_called_with("B", False)
 
     def test_version_code_hour(self):
@@ -261,38 +245,33 @@ class TestBuildTask(unittest.TestCase):
 
 class TestDownload(unittest.TestCase):
     def test_an_interrupted_stream_is_a_miss(self):
-        import tempfile
+        def stream(*args, **kwargs):
+            yield b"\x1f\x8b"
+            raise ProtocolError("Connection broken")
 
-        from urllib3.exceptions import ProtocolError
-
-        class Response:
-            status_code = 200
-            headers = {"Content-Encoding": "gzip"}
-
-            class raw:
-                @staticmethod
-                def stream(*args, **kwargs):
-                    yield b"\x1f\x8b"
-                    raise ProtocolError("Connection broken")
-
-            def __enter__(self):
-                return self
-
-            def __exit__(self, *exc):
-                return False
-
-        with tempfile.TemporaryDirectory() as d, \
-                mock.patch.object(r8.net, "get", return_value=Response()):
-            path = os.path.join(d, "B.mapping.gz")
-            self.assertFalse(r8._download("B", path))
+        response = SimpleNamespace(status_code=200, headers={"Content-Encoding": "gzip"},
+                                   raw=SimpleNamespace(stream=stream))
+        with TemporaryDirectory() as d, \
+                mock.patch.object(r8.net, "get", return_value=nullcontext(response)):
+            self.assertFalse(r8._download("B", Path(d) / "B.mapping.gz"))
             self.assertEqual(os.listdir(d), [])
 
-    def test_a_stalled_download_is_cut(self):
-        # The read timeout is per chunk: a trickle would never trip it, the deadline does.
-        with mock.patch.object(r8.time, "monotonic", side_effect=[1, 10 ** 6]), \
-                open(os.devnull, "wb") as sink:
+    def test_a_trickling_download_respects_the_deadline(self):
+        with mock.patch.object(r8.time, "monotonic", side_effect=[1, 6]):
             with self.assertRaises(ValueError):
-                r8._copy([b"a", b"b"], sink, 5)
+                r8._copy([b"a", b"b"], BytesIO(), deadline=5)
+
+    def test_disk_mapping_is_loaded_once_without_a_download(self):
+        with TemporaryDirectory() as d, \
+                mock.patch.multiple(r8, CACHE_DIR=d, _loaded=(None, None)), \
+                mock.patch.object(r8, "_download") as download:
+            mapping = Path(d) / "B.mapping.gz"
+            mapping.write_bytes(gzip.compress(MAPPING.read_bytes()))
+            retracer = r8._load("B", download=False)
+            self.assertIn("GeckoEngine.kt:188", retracer.retrace(TEXT))
+            self.assertIs(r8._load("B"), retracer)
+            self.assertEqual(list(Path(d).iterdir()), [mapping])
+            download.assert_not_called()
 
 
 if __name__ == "__main__":

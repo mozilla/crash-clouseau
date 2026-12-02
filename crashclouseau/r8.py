@@ -9,7 +9,7 @@ behind the indexed signing task (``tcindex``). Retracing is ``rs-retrace``, byte
 to R8's ``retrace`` on 30,554 stacks (``spike/r8``).
 """
 
-from collections import OrderedDict
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 import gzip
 import os
@@ -19,6 +19,7 @@ import shutil
 import tempfile
 import threading
 import time
+import zlib
 
 import rs_retrace
 
@@ -29,12 +30,8 @@ PRODUCTS = tcindex.PRODUCTS
 MAPPING_ARTIFACT = "public/build/mapping.txt"
 CACHE_DIR = os.environ.get("CLOUSEAU_R8_CACHE", "") or os.path.join(
     tempfile.gettempdir(), "clouseau-r8")
-# ~17 MB per gzipped mapping on disk; ~86 MB per loaded Retracer in memory. One loaded: the
-# web dyno retraces too (a trigger scores its stack), and a reload from disk is ~1.5 s. The
-# disk keeps the builds a tick's Java clustering walks (`datacollector.get_uuids_java`, one
-# mapping per build), so they are not downloaded again every 20 minutes.
+# Keep several compressed mappings (~17 MB each) on disk and one retracer (~86 MB) in memory.
 DISK_MAX = int(os.environ.get("CLOUSEAU_R8_DISK_MAX") or 32)
-LOADED_MAX = 1
 # Mappings are 17 MB gzipped (221 MB plain): anything far above is not one.
 MAX_DOWNLOAD = 100 * 1024 * 1024
 DOWNLOAD_TIMEOUT = (10, 60)
@@ -42,28 +39,23 @@ DOWNLOAD_TIMEOUT = (10, 60)
 DOWNLOAD_DEADLINE = 90
 # A build without a mapping is asked again after this long (a transient failure looks alike).
 MISS_TTL = 3600
+END_RETRY = 60
 
-_LOCK = threading.RLock()
-_LOADED = OrderedDict()  # build task id -> rs_retrace.Retracer
+_LOCK = threading.Lock()
+_loaded = (None, None)  # task ID and retracer
 _BUILDS = {}  # (channel, buildid) -> _Build
-_MISSES = {}  # (channel, buildid) -> time of the miss
+_MISSES = {}  # (channel, buildid) -> retry deadline
 
 
 # ------------------------------------------------------------------ finding the mapping
 
 
-class _Build(object):
-    """A build's ``build-apk-*`` task and the window its versionCode hour must fall in. ``end``
-    None is a status not read yet (``asked`` when it was last tried), never "no bound"."""
-
-    __slots__ = ("task", "pushed", "end", "asked")
-
-    def __init__(self, task, pushed, end, asked=0.0):
-        self.task, self.pushed, self.end, self.asked = task, pushed, end, asked
-
-
-# How often a build whose end could not be read is asked again.
-END_RETRY = 60
+@dataclass(slots=True)
+class _Build:
+    task: str
+    pushed: datetime
+    end: datetime | None = None
+    retry_status_at: float = 0
 
 
 def version_code_hour(code):
@@ -100,7 +92,8 @@ def _resolve_build(channel, buildid):
         build = _get_json("{}/task/{}".format(tcindex.QUEUE, tid)) or {}
         if not (build.get("metadata") or {}).get("name", "").startswith("build-apk-"):
             continue
-        return _Build(tid, pushed, _build_end(tid), time.time())
+        end = _build_end(tid)
+        return _Build(tid, pushed, end, time.monotonic() + END_RETRY)
     return None
 
 
@@ -112,19 +105,22 @@ def _build_end(task_id):
     return datetime.fromisoformat(resolved.replace("Z", "+00:00")) if resolved else None
 
 
-def _version_code_fits(build, version_code):
-    """Whether a REPORT's versionCode hour is in its build's [push hour, build end]: the hour
-    is gradle's, neither the push nor the build task's start (11-26: push 19:31, code 20:00,
-    build 22:03-22:12). True with no code; False before the push; None when the end is not
-    known yet (the report is then not retraced: a wrong mapping is worse than none)."""
+def _version_code_fits(build, version_code, download):
+    """Gradle's versionCode hour must fall between the push hour and the build's end."""
     hour = version_code_hour(version_code)
     if hour is None:
         return True
-    if hour < build.pushed.replace(minute=0, second=0) or (build.end and hour > build.end):
-        logger.warning("r8: versionCode %s (%s) is not build task %s (%s-%s)", version_code,
-                       hour, build.task, build.pushed, build.end)
-        return False
-    return True if build.end else None
+    if hour >= build.pushed.replace(minute=0, second=0):
+        if build.end is None and download and time.monotonic() >= build.retry_status_at:
+            build.retry_status_at = time.monotonic() + END_RETRY
+            build.end = _build_end(build.task)
+        if build.end is None:
+            return False
+        if hour <= build.end:
+            return True
+    logger.warning("r8: versionCode %s (%s) is outside build task %s (%s to %s)", version_code,
+                   hour, build.task, build.pushed, build.end)
+    return False
 
 
 def _copy(chunks, sink, deadline):
@@ -139,12 +135,10 @@ def _copy(chunks, sink, deadline):
 
 
 def _download(task_id, path):
-    """The gzipped mapping of *task_id* at *path*; False when there is none. Never raises:
-    an interrupted stream (urllib3's ``ProtocolError`` escapes ``r.raw``) costs the mapping,
-    not the caller's tick."""
+    """Download a gzipped mapping and publish it atomically in the disk cache."""
     url = "{}/task/{}/artifacts/{}".format(tcindex.QUEUE, task_id, MAPPING_ARTIFACT)
-    tmp = path + ".part"
     deadline = time.monotonic() + DOWNLOAD_DEADLINE
+    tmp = None
     try:
         with net.get(url, stream=True, timeout=DOWNLOAD_TIMEOUT,
                      headers={"Accept-Encoding": "gzip"}) as r:
@@ -152,8 +146,8 @@ def _download(task_id, path):
                 if r.status_code != 404:
                     logger.warning("r8: %s -> %d", url, r.status_code)
                 return False
-            with open(tmp, "wb") as out:
-                # Stored gzipped: keep the bytes as served, or gzip a plain answer.
+            with tempfile.NamedTemporaryFile(dir=path.parent, suffix=".part", delete=False) as out:
+                tmp = Path(out.name)
                 if r.headers.get("Content-Encoding") == "gzip":
                     _copy(r.raw.stream(1 << 20, decode_content=False), out, deadline)
                 else:
@@ -163,47 +157,51 @@ def _download(task_id, path):
         return True
     except Exception as exc:
         logger.warning("r8: mapping of %s not downloaded: %s", task_id, exc)
-        if os.path.exists(tmp):
-            os.remove(tmp)
         return False
+    finally:
+        if tmp is not None:
+            tmp.unlink(missing_ok=True)
 
 
-def _evict():
-    files = sorted((os.path.join(CACHE_DIR, f) for f in os.listdir(CACHE_DIR)
-                    if f.endswith(".mapping.gz")), key=os.path.getmtime)
-    for f in files[:max(0, len(files) - DISK_MAX)]:
-        os.remove(f)
+def _evict(cache_dir):
+    # Other worker processes can evict between listing, stat and unlink.
+    files = []
+    for path in cache_dir.glob("*.mapping.gz"):
+        try:
+            files.append((path.stat().st_mtime, path))
+        except FileNotFoundError:
+            continue
+    for _, path in sorted(files)[:max(0, len(files) - DISK_MAX)]:
+        path.unlink(missing_ok=True)
 
 
 def _load(task_id, download=True):
-    """A Retracer for *task_id* (downloaded, cached on disk, kept in memory), or None.
-    ``download`` False only uses what is already on disk or loaded."""
-    if task_id in _LOADED:
-        _LOADED.move_to_end(task_id)
-        return _LOADED[task_id]
-    os.makedirs(CACHE_DIR, exist_ok=True)
-    path = os.path.join(CACHE_DIR, task_id + ".mapping.gz")
-    if not os.path.exists(path):
-        if not download or not _download(task_id, path):
+    """Load a mapping from memory, disk, or Taskcluster."""
+    global _loaded
+    if task_id == _loaded[0]:
+        return _loaded[1]
+    cache_dir = Path(CACHE_DIR)
+    path = cache_dir / (task_id + ".mapping.gz")
+    if not path.exists():
+        if not download:
             return None
-        _evict()
-    os.utime(path)
-    # Loading by PATH peaks at ~98 MB; from bytes it is 480 MB (spike/r8/README.md).
-    fd, plain = tempfile.mkstemp(dir=CACHE_DIR, suffix=".txt")
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        if not _download(task_id, path):
+            return None
+        _evict(cache_dir)
+    # Loading from a file uses much less memory than passing decompressed bytes.
     try:
-        with gzip.open(path, "rb") as src, os.fdopen(fd, "wb") as dst:
-            shutil.copyfileobj(src, dst, 1 << 20)
-        retracer = rs_retrace.Retracer(Path(plain))
-    except Exception as exc:
+        with gzip.open(path, "rb") as src, tempfile.NamedTemporaryFile(
+                dir=cache_dir, suffix=".txt", delete_on_close=False) as plain:
+            os.utime(src.fileno())
+            shutil.copyfileobj(src, plain, 1 << 20)
+            plain.close()
+            retracer = rs_retrace.Retracer(Path(plain.name))
+    except (EOFError, ValueError, gzip.BadGzipFile, zlib.error) as exc:
         logger.warning("r8: mapping of %s unreadable: %s", task_id, exc)
-        os.remove(path)
+        path.unlink(missing_ok=True)
         return None
-    finally:
-        if os.path.exists(plain):
-            os.remove(plain)
-    _LOADED[task_id] = retracer
-    while len(_LOADED) > LOADED_MAX:
-        _LOADED.popitem(last=False)
+    _loaded = (task_id, retracer)
     return retracer
 
 
@@ -218,32 +216,25 @@ def retracer_for(product, channel, buildid, version_code=None, download=True):
     key = (channel, str(buildid or ""))
     try:
         with _LOCK:
+            if download and time.monotonic() < _MISSES.get(key, 0):
+                return None, None
             build = _BUILDS.get(key)
-            if build is None:
-                if not download or time.time() - _MISSES.get(key, 0) < MISS_TTL:
-                    return None, None
+            if build is None and download:
                 build = _resolve_build(channel, key[1])
-                if build is None:
-                    _MISSES[key] = time.time()
+                if build is not None:
+                    _BUILDS[key] = build
+            if build is not None:
+                if not _version_code_fits(build, version_code, download):
                     return None, None
-                _BUILDS[key] = build
-            if build.end is None and download and time.time() - build.asked >= END_RETRY:
-                # A status that failed once is asked again, not trusted as "no bound".
-                build.end, build.asked = _build_end(build.task), time.time()
-            if not _version_code_fits(build, version_code):
-                return None, None
-            # A recent failed download of a resolved build: not retried every report.
-            if download and time.time() - _MISSES.get(key, 0) < MISS_TTL:
-                return None, None
-            retracer = _load(build.task, download)
-            if retracer is None:
-                if download:
-                    _MISSES[key] = time.time()
-                return None, None
-            return build.task, retracer
+                retracer = _load(build.task, download)
+                if retracer is not None:
+                    _MISSES.pop(key, None)
+                    return build.task, retracer
+            if download:
+                _MISSES[key] = time.monotonic() + MISS_TTL
     except Exception:
         logger.warning("r8: no mapping for %s/%s", channel, buildid, exc_info=True)
-        return None, None
+    return None, None
 
 
 # ------------------------------------------------------------------ retracing
@@ -252,17 +243,10 @@ def retracer_for(product, channel, buildid, version_code=None, download=True):
 _FRAME = re.compile(r"^\s*(<OR>\s+)?at (\S+)\.([^.\s(]+)\((.*)\)\s*$")
 
 
-def _split_module(frame):
-    """(class, method); ``CrashReporterUnableToRestoreException`` frames put both in
-    ``module`` with an empty ``function``."""
-    module, function = frame.get("module") or "", frame.get("function") or ""
-    if not function and "." in module:
-        module, function = module.rsplit(".", 1)
-    return module, function
-
-
 def _render_frame(frame):
-    module, function = _split_module(frame)
+    module, function = frame.get("module") or "", frame.get("function") or ""
+    # Socorro can put the complete dotted name in module.
+    name = module if not function and "." in module else f"{module}.{function}"
     line = frame.get("lineno")
     filename = frame.get("filename") or "Unknown Source"
     if line == -2:
@@ -271,7 +255,7 @@ def _render_frame(frame):
         loc = "{}:{}".format(filename, line)
     else:
         loc = filename
-    return "\tat {}.{}({})".format(module, function, loc)
+    return f"\tat {name}({loc})"
 
 
 def _parse_frame(line):
@@ -280,7 +264,7 @@ def _parse_frame(line):
     if not m:
         return None
     alt, module, function, loc = m.groups()
-    frame = {"module": module, "function": function, "retraced": True}
+    frame = {"module": module, "function": function}
     if loc == "Native Method":
         frame["lineno"] = -2
     elif loc != "Unknown Source":
@@ -301,16 +285,17 @@ def _retrace_value(retracer, value):
     module = value.get("module") or st.get("module") or ""
     typ = value.get("type") or st.get("type") or ""
     header = "{}.{}".format(module, typ) if module else typ
-    frames = st.get("frames") or []
-    lines = [header] + [_render_frame(f) for f in frames]
-    prev = retracer.retrace(header).splitlines()
+    trace = header
+    prev = retracer.retrace(trace).splitlines()
     out_frames = []
-    for k, frame in enumerate(frames, start=1):
-        cur = retracer.retrace("\n".join(lines[:k + 1])).splitlines()
+    for frame in st.get("frames") or ():
+        line = _render_frame(frame)
+        trace += "\n" + line
+        cur = retracer.retrace(trace).splitlines()
         if cur[:len(prev)] != prev:
             raise ValueError("retrace output is not a prefix")
         added, prev = cur[len(prev):], cur
-        if [a.strip() for a in added] == [lines[k].strip()]:
+        if len(added) == 1 and added[0].strip() == line.strip():
             out_frames.append(frame)
             continue
         for a in added:
@@ -351,9 +336,9 @@ def retrace_exception(retracer, java_exception):
     """Socorro's ``java_exception`` with every value retraced (order kept: cause first) and
     ``r8_retraced`` set: its lines are source lines, including the frames R8 left alone
     (framework and library code it never rewrote)."""
-    values = ((java_exception or {}).get("exception") or {}).get("values") or []
-    exc = dict(java_exception["exception"], values=[_retrace_value(retracer, v) for v in values])
-    return dict(java_exception, exception=exc, r8_retraced=True)
+    exception = java_exception["exception"]
+    values = [_retrace_value(retracer, value) for value in exception.get("values") or ()]
+    return dict(java_exception, exception=dict(exception, values=values), r8_retraced=True)
 
 
 def retraced(raw_crash):
@@ -374,24 +359,20 @@ def _join(sep, parts):
 
 
 def _java_signature_parts(text):
-    """``(signature, exception class, description kept in it)`` per Socorro's
-    ``JavaSignatureTool``, or None for an empty text."""
-    lines = [x.strip() for x in (text or "").splitlines()]
+    """Socorro's signature and the description it kept, or None for empty text."""
+    lines = (text or "").splitlines()
     if not lines:
         return None
-    if ":" in lines[0]:
-        cls, desc = lines[0].split(":", 1)
-        cls, desc = cls.strip(), _JAVA_HEX_ADDR.sub("@<addr>", desc).strip()
-    else:
-        cls, desc = lines[0], ""
-    method = _JAVA_LINE_NUMBER.sub(".java)", lines[1]) if len(lines) > 1 else ""
+    cls, _, desc = lines[0].partition(":")
+    cls, desc = cls.strip(), _JAVA_HEX_ADDR.sub("@<addr>", desc).strip()
+    method = _JAVA_LINE_NUMBER.sub(".java)", lines[1].strip()) if len(lines) > 1 else ""
     if desc.endswith("<addr>"):
         sig = _join(": ", (cls, desc, method))
     else:
         sig = _join(": ", (cls, _join(" ", (desc, method))))
     if len(sig) > _SIGNATURE_MAX:
         sig, desc = ": ".join((cls, method)), ""
-    return sig, cls, desc
+    return sig, desc
 
 
 def java_signature(text):
@@ -400,19 +381,11 @@ def java_signature(text):
     return parts[0] if parts else None
 
 
-def java_exception_head(text, original=None):
-    """The exception part of Socorro's signature: the class of *text*, and the description
-    Socorro's signature keeps (``@<addr>``-normalised, dropped past 255 characters). Socorro
-    decided that on the ORIGINAL trace: retraced names are longer and would push a kept
-    message over the limit, so with *original* the description is the one it kept there."""
-    parts = _java_signature_parts(text)
-    if not parts:
-        return ""
-    _, cls, desc = parts
-    if original is not None:
-        kept = _java_signature_parts(original)
-        desc = kept[2] if kept else ""
-    return _join(": ", (cls, desc))
+def java_exception_head(retraced_header, original):
+    """Combine the retraced class with the message Socorro kept on the original trace."""
+    cls = retraced_header.partition(":")[0].strip()
+    parts = _java_signature_parts(original)
+    return _join(": ", (cls, parts[1] if parts else ""))
 
 
 def java_exception_signature(java_exception):

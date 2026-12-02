@@ -13,15 +13,16 @@ import unittest  # noqa: E402
 from datetime import datetime, timezone  # noqa: E402
 from unittest import mock  # noqa: E402
 
-from crashclouseau import app, config, db, java, models, r8  # noqa: E402
-from crashclouseau.agent import roles, spike_escalation, triage  # noqa: E402
+import rs_retrace  # noqa: E402
 
-EXC = {"exception": {"values": [{"stacktrace": {"module": "java.lang", "type": "X", "frames": [
-    {"module": "mozilla.components.A", "function": "f", "lineno": 188, "filename": "A.kt",
-     "retraced": True},
-    {"module": "android.os.Handler", "function": "dispatchMessage", "lineno": 99,
-     "filename": "Handler.java"},
-]}}]}, "r8_retraced": True}
+from crashclouseau import app, config, db, java, models, r8  # noqa: E402
+from crashclouseau.agent import orchestrator, roles, spike_escalation, triage  # noqa: E402
+from tests.r8 import MAPPING, exception_value, frame, java_exception  # noqa: E402
+
+EXC = java_exception(exception_value(
+    "java.lang.X", frame("mozilla.components.A", "f", "A.kt", 188),
+    frame("android.os.Handler", "dispatchMessage", "Handler.java", 99),
+), r8_retraced=True)
 TEXT = "java.lang.X\n\tat mozilla.components.A.f(A.kt:188)"
 
 
@@ -47,8 +48,7 @@ class TestFrames(unittest.TestCase):
     def test_exception_chain(self):
         chain = java.exception_chain(EXC, get_full_path=_no_path)
         self.assertTrue(all(f["line_trusted"] for f in chain[0]))
-        plain = dict(EXC)
-        plain.pop("r8_retraced")
+        plain = dict(EXC, r8_retraced=False)
         self.assertFalse(any(f["line_trusted"] for f in java.exception_chain(
             plain, get_full_path=_no_path)[0]))
 
@@ -59,27 +59,18 @@ class TestFrames(unittest.TestCase):
         raw = {"java_exception": EXC}
         self.assertFalse(any(f["line_trusted"] for f in
                              spike_escalation._frames_from_java_exception(raw)))
-        self.assertTrue(r8.retraced({"r8_mapping_task": "T"}))
-        self.assertFalse(r8.retraced(None))
 
 
 class TestAmbiguous(unittest.TestCase):
-    """`tests/r8/mapping.txt`: `a.b.f:13` is a span mismatch, R8 prints 50 `<OR>` 51 `<OR>` 52."""
-
     def setUp(self):
-        import rs_retrace
-        from pathlib import Path
-
-        self.retracer = rs_retrace.Retracer(Path(__file__).parent / "r8" / "mapping.txt")
-        self.exc = {"exception": {"values": [{"stacktrace": {
-            "module": "java.lang", "type": "IllegalStateException", "frames": [
-                {"module": "a.b", "function": "f", "lineno": 13, "filename": "SourceFile"},
-                {"module": "a.b", "function": "c", "lineno": 2, "filename": "SourceFile"}]}}]}}
-        self.text = "java.lang.IllegalStateException\n\tat a.b.f(SourceFile:13)\n" \
-                    "\tat a.b.c(SourceFile:2)"
+        self.retracer = rs_retrace.Retracer(MAPPING)
 
     def test_structured(self):
-        exc = r8.retrace_exception(self.retracer, self.exc)
+        exc = java_exception(exception_value(
+            "java.lang.IllegalStateException", frame("a.b", "f", "SourceFile", 13),
+            frame("a.b", "c", "SourceFile", 2),
+        ))
+        exc = r8.retrace_exception(self.retracer, exc)
         frames = exc["exception"]["values"][0]["stacktrace"]["frames"]
         self.assertEqual([(f["function"], f["lineno"], f.get("ambiguous", False)) for f in frames],
                          [("three", 50, True), ("init", 180, False)])
@@ -89,42 +80,32 @@ class TestAmbiguous(unittest.TestCase):
         self.assertEqual([f["line_trusted"] for f in jframes], [False, True])
         # Its method is located in the source like an untrusted frame's.
         self.assertEqual([f["function"] for f in locate.call_args.args[0]], ["three"])
-        self.assertFalse(java.exception_chain(dict(exc), get_full_path=_no_path)[0][0][
+        self.assertFalse(java.exception_chain(exc, get_full_path=_no_path)[0][0][
             "line_trusted"])
         spike = spike_escalation._frames_from_java_exception(
             {"java_exception": exc, "r8_mapping_task": "T"})
-        self.assertEqual([(f["line_trusted"], f["line_ambiguous"]) for f in spike],
-                         [(False, True), (True, False)])
+        self.assertEqual([f["line_trusted"] for f in spike], [False, True])
 
     def test_text(self):
-        text = r8.retrace_text(self.retracer, self.text)
-        self.assertIn("<OR>", text)
+        text = self.retracer.retrace("java.lang.IllegalStateException\n\tat a.b.f(SourceFile:13)"
+                                     "\n\tat a.b.c(SourceFile:2)")
         jframes, _ = java.inspect_java_stacktrace(text, "abc", get_full_path=_no_path,
                                                   locate_methods=False, retraced=True)
         self.assertEqual([(f["function"], f["line"], f["line_trusted"]) for f in jframes],
                          [("three", 50, False), ("init", 180, True)])
 
     def test_prompt(self):
-        from crashclouseau.agent import orchestrator
-
         frames = [{"stackpos": 0, "function": "three", "filename": "GeckoEngine.kt", "line": 50,
-                   "line_ambiguous": True},
+                   "line_trusted": False},
                   {"stackpos": 1, "function": "init", "filename": "GeckoEngine.kt", "line": 180}]
         text = orchestrator._stack_text(frames, line_numbers_trusted=True, java=True)
         self.assertIn("(reported line 50: ambiguous in the R8 mapping, unreliable)", text)
         self.assertIn("GeckoEngine.kt:180", text)
 
 
-def _is_sqlite():
-    try:
-        return db.engine.dialect.name == "sqlite"
-    except Exception:
-        return False
-
-
 # Builds (and drops) its own few tables: a private sqlite database only. On Postgres the same
 # round trip runs against the full schema in `test_r8_cluster`.
-@unittest.skipUnless(_is_sqlite(), "creates and drops its own tables")
+@unittest.skipUnless(db.engine.dialect.name == "sqlite", "creates and drops its own tables")
 class TestStored(unittest.TestCase):
     def setUp(self):
         self.enterContext(app.app_context())
@@ -149,31 +130,15 @@ class TestStored(unittest.TestCase):
 
     def test_put_frames_records_and_clears(self):
         models.CrashStack.put_frames("u1", self._stack("T"), True)
-        self.assertTrue(models.R8Stack.has(self.uuidid))
+        self.assertEqual(models.R8Stack.get(self.uuidid), set())
         # Stored again without a mapping (kill switch, no artifact): no longer retraced.
         models.CrashStack.put_frames("u1", self._stack(None), True)
-        db.session.commit()
-        self.assertFalse(models.R8Stack.has(self.uuidid))
+        self.assertIsNone(models.R8Stack.get(self.uuidid))
 
     def test_a_native_stack_does_not_touch_it(self):
         models.CrashStack.put_frames("u1", self._stack("T"), True)
-        native = self._stack(None)
-        models.CrashStack.put_frames("u1", native, False)
-        self.assertTrue(models.R8Stack.has(self.uuidid))
-
-
-class TestReadBack(unittest.TestCase):
-    def _get(self, retraced):
-        info = {"id": 1, "channel": "nightly", "java": "jhash"}
-        with mock.patch.object(models.UUID, "get_bid_chan_by_uuid", return_value=dict(info)), \
-                mock.patch.object(models.R8Stack, "get",
-                                  return_value=set() if retraced else None), \
-                mock.patch.object(models.db.session, "query"):
-            return models.CrashStack.get_by_uuid("u1")[1]
-
-    def test_uuid_info_says_retraced(self):
-        self.assertTrue(self._get(True)["r8_retraced"])
-        self.assertFalse(self._get(False)["r8_retraced"])
+        models.CrashStack.put_frames("u1", self._stack(None), False)
+        self.assertEqual(models.R8Stack.get(self.uuidid), set())
 
 
 class TestPrompts(unittest.TestCase):

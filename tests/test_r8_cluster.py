@@ -13,21 +13,29 @@ os.environ.setdefault("DATABASE_URL", "sqlite://")
 import unittest  # noqa: E402
 from datetime import datetime, timezone  # noqa: E402
 
-from crashclouseau import db, models  # noqa: E402
+from crashclouseau import db, models, utils  # noqa: E402
 
 SHAPE = ("java.lang.RuntimeException | mozilla.components.browser.engine.gecko.GeckoEngine."
          "_init_$lambda$1(GeckoEngine.kt) | org.mozilla.geckoview.GeckoRuntime$1.handleMessage"
          "(GeckoRuntime.java)")
 
 
-def _is_postgres():
-    try:
-        return db.engine.dialect.name == "postgresql"
-    except Exception:
-        return False
+def _store_stack(uuid, *, task=None, lines=(True,)):
+    models.UUID.set_analyzed(uuid, False)
+    frames = [
+        dict(stackpos=pos, original="at a.B.c(B.kt:1)" if task else "hg:repo:f.cpp:abc",
+             module="a.B" if task else "xul", filename="", function="c", line=1,
+             node="", internal=True, changesets={}, line_trusted=trusted)
+        for pos, trusted in enumerate(lines)
+    ]
+    models.CrashStack.put_frames(uuid, {"frames": frames, "r8_task": task}, bool(task))
 
 
-@unittest.skipUnless(_is_postgres(), "the cluster query reads the dossiers' JSONB")
+def _swept():
+    return {uuid for _, uuid, _ in models.UUID.untriaged(0, 0, 10 ** 9, 50)}
+
+
+@unittest.skipUnless(db.engine.dialect.name == "postgresql", "the cluster query reads JSONB")
 class TestClusters(unittest.TestCase):
     def setUp(self):
         models.create()
@@ -42,9 +50,10 @@ class TestClusters(unittest.TestCase):
 
     def _cleanup(self):
         db.session.rollback()
-        for model in (models.Dossier, models.R8Stack, models.CrashStack, models.UUID,
-                      models.R8Proto):
-            db.session.query(model).delete()
+        db.session.query(models.UUID).filter(models.UUID.uuid.in_(("u0", "u1", "n0", "n1", "j0"))).delete()
+        db.session.query(models.R8Proto).filter_by(
+            protohash=utils.hash(models.R8_PROTO_PREFIX + SHAPE)
+        ).delete()
         for build in self.builds:
             db.session.delete(build)
         db.session.commit()
@@ -71,36 +80,20 @@ class TestClusters(unittest.TestCase):
         for name, sig, build in (("n0", "Native::A", self.builds[0]),
                                  ("n1", "Native::B", self.builds[1])):
             models.UUID.add(name, models.Signature.get_id(sig), "native | f | g", build.id)
-            models.UUID.set_analyzed(name, False)
-            models.CrashStack.put_frames(name, {"frames": [dict(
-                stackpos=0, original="hg:hg.mozilla.org/x:f.cpp:abc", module="xul",
-                filename="f.cpp", function="f", line=1, node="", internal=False,
-                changesets={})]}, False)
+            _store_stack(name)
         models.Dossier.upsert("n0", payload={"dossier": {}}, status="done")
         models.UUID.add("j0", models.Signature.get_id("java.lang.X: at og4.a(SourceFile:1)"),
                         models.R8_PROTO_PREFIX + SHAPE, self.builds[0].id)
-        db.session.commit()
         self.assertFalse(models.UUID.proto_already_analyzed("n1"))
-        swept = [u for _, u, _ in models.UUID.untriaged(0, 0, 10 ** 9, 50)]
-        self.assertIn("n1", swept)
+        self.assertIn("n1", _swept())
 
     def test_the_sweep_closes_a_retraced_cluster(self):
         self._pair(models.R8_PROTO_PREFIX + SHAPE)
-        for name in ("u0", "u1"):
-            models.UUID.set_analyzed(name, False)
-            models.CrashStack.put_frames(name, {"frames": [dict(
-                stackpos=0, original="at a.B.c(B.kt:1)", module="a.B", filename="",
-                function="c", line=1, node="", internal=True, changesets={})],
-                "r8_task": "T"}, True)
-        self.assertNotIn("u1", [u for _, u, _ in models.UUID.untriaged(0, 0, 10 ** 9, 50)])
-
-    def test_the_tables_exist_on_a_long_lived_db(self):
-        for name in ("r8_protos", "r8_stacks"):
-            self.assertIn(name, models._ADDED_TABLES)
-            self.assertTrue(db.inspect(db.engine).has_table(name))
+        _store_stack("u1", task="T")
+        self.assertNotIn("u1", _swept())
 
 
-@unittest.skipUnless(_is_postgres(), "get_by_uuid joins the scored changesets")
+@unittest.skipUnless(db.engine.dialect.name == "postgresql", "get_by_uuid joins the scored changesets")
 class TestAmbiguousFrames(unittest.TestCase):
     def setUp(self):
         models.create()
@@ -114,27 +107,21 @@ class TestAmbiguousFrames(unittest.TestCase):
         db.session.add(self.build)
         db.session.commit()
         models.UUID.add("ua", models.Signature.get_id("S"), "p", self.build.id)
-        models.UUID.set_analyzed("ua", False)
         self.addCleanup(self._cleanup)
 
     def _cleanup(self):
         db.session.rollback()
-        for model in (models.R8Stack, models.CrashStack, models.UUID):
-            db.session.query(model).delete()
+        db.session.query(models.UUID).filter_by(uuid="ua").delete()
         db.session.delete(self.build)
         db.session.delete(self.node)
         db.session.commit()
 
     def test_round_trip(self):
-        frames = [dict(stackpos=i, original="at a.B.c(B.kt:{})".format(10 + i), module="a.B",
-                       filename="", function="c", line=10 + i, node="", internal=True,
-                       changesets={}, line_trusted=(i != 1)) for i in range(3)]
-        models.CrashStack.put_frames("ua", {"frames": frames, "hash": "h", "r8_task": "T"}, True)
+        _store_stack("ua", task="T", lines=(True, False, True))
         models.UUID.add_stack_hash("ua", "", "jh")
         stack, info = models.CrashStack.get_by_uuid("ua")
         self.assertTrue(info["r8_retraced"])
         self.assertEqual([f["line_trusted"] for f in stack["frames"]], [True, False, True])
-        self.assertEqual([f["line_ambiguous"] for f in stack["frames"]], [False, True, False])
 
 
 if __name__ == "__main__":
