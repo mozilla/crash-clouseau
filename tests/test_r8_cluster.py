@@ -2,10 +2,6 @@
 # License, v. 2.0. If a copy of the MPL was not distributed with this file,
 # You can obtain one at http://mozilla.org/MPL/2.0/.
 
-# Retraced Fenix Java stacks on Postgres: a retraced shape is one cluster across R8's per-build
-# signatures, and a stored stack keeps the positions the R8 mapping left ambiguous.
-#   DATABASE_URL=postgresql://clouseau:passwd@localhost:55432/clouseau_test \
-#     REDIS_URL=redis://localhost:6379/0 uv run python -m unittest tests.test_r8_cluster
 import os
 
 os.environ.setdefault("DATABASE_URL", "sqlite://")
@@ -59,7 +55,6 @@ class TestClusters(unittest.TestCase):
         db.session.commit()
 
     def _pair(self, proto):
-        """The same crash site on two builds, under two R8 spellings of its signature."""
         for i, (spelling, build) in enumerate(zip(("og4", "pk7"), self.builds)):
             sig = models.Signature.get_id(
                 "java.lang.RuntimeException: at {}.onShutdown(R8$$SyntheticClass:5)".format(spelling))
@@ -75,8 +70,6 @@ class TestClusters(unittest.TestCase):
         self.assertFalse(models.UUID.proto_already_analyzed("u1"))
 
     def test_an_unrelated_r8_shape_leaves_native_clusters_alone(self):
-        # Two native crashes, one shape, two signatures: two clusters, as before -- in the
-        # direct gate AND in the sweep, whatever R8 shape exists elsewhere.
         for name, sig, build in (("n0", "Native::A", self.builds[0]),
                                  ("n1", "Native::B", self.builds[1])):
             models.UUID.add(name, models.Signature.get_id(sig), "native | f | g", build.id)

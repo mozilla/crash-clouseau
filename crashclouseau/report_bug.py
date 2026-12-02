@@ -3408,8 +3408,6 @@ def build_bug_preview(uuid_info, stack, dossier, related_bugs=None, other_app_bu
         # 255-character limit, which 1.3% of signatures exceed — see ``bug_title``. A bucket
         # bug is the exception: its title is its cause, and the channel's `[new in release]`
         # mark -- a statement about the signature -- stays off it.
-        # A Fenix Java crash is titled with its deobfuscated signature; `cf_crash_signature`
-        # keeps Socorro's (obfuscated, per build) one.
         "title": bucket_name if bucket else bug_title(
             r8.title_signature(uuid_info.get("signature"), uuid=uuid,
                                product=uuid_info.get("product")),

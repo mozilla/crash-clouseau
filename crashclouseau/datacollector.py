@@ -801,8 +801,8 @@ def _refused(exc):
     return isinstance(exc, requests.HTTPError) and status in REFUSED_STATUSES
 
 
-def _search_each(bid, signatures, sgns, queries, single):
-    """Retry signatures individually after a 406 or 414 response."""
+def _search_each(bid, signatures, sgns, queries, single, *, discard=None):
+    """Retry signatures individually after a 406 or 414, discarding partial results."""
     search = socorro.SuperSearch(queries=queries)
     try:
         search.wait()
@@ -822,6 +822,8 @@ def _search_each(bid, signatures, sgns, queries, single):
     def reset(sgn):
         signatures[sgn]["protos"][bid] = []
         signatures[sgn]["installs"][bid] = 0
+        if discard is not None:
+            discard(sgn)
 
     for sgn in sgns:
         reset(sgn)
@@ -906,11 +908,10 @@ JAVA_PROTO_FALLBACK_FRAMES = 3
 
 
 def java_proto(stack_trace, *, retraced=None):
-    """Build a line-free Java proto from our first frames, or a few framework frames.
+    """Build a line-free Java proto using our frames when available.
 
-    With a retraced stack, use its frame and exception names and preserve the message
-    Socorro kept on the original trace. The ``r8 | `` prefix enables cross-signature
-    deduplication. Keep the existing ``java | `` format when no mapping is available."""
+    For retraced stacks, use the original trace to decide whether to retain the
+    exception message. The ``r8 | `` prefix enables cross-signature deduplication."""
     lines = (retraced or stack_trace or "").splitlines()
     if not lines:
         return ""
@@ -939,29 +940,24 @@ def java_proto(stack_trace, *, retraced=None):
 
 
 def get_uuids_java(product, signatures, search_date, channel, cap):
-    """The uuids of the Java-class signatures in *signatures*: ONE SuperSearch per (signature,
-    build) reading the ``uuid`` and ``java_stack_trace`` columns, clustered client-side by
-    ``java_proto`` into at most *cap* shapes per pair (loudest first), each entered as
-    ``{"proto", "count", "uuid"}`` exactly like a native proto-signature cluster. ``installs``
-    comes from a ``_cardinality.install_time`` facet on the same query, 0 coerced to 1 the way
-    the native fetchers do.
+    """Fetch Java reports and keep the *cap* most frequent shapes per signature and build.
 
-    A column read, not a facet, because Socorro has no ``java_stack_trace`` aggregation and a
-    ``uuid`` facet gives one arbitrary report per signature. The sample is
-    ``max(4 * cap, 20)`` hits (a 20-hit signature collapsed to 1 shape live), so ``count`` is a
-    within-sample figure that nothing downstream reads -- ``UUID.add`` stores the uuid under
-    ``hash(proto)``. *cap* is the caller's: ``thresholds.protos`` for a spike pick,
-    ``spike.rising_protos`` for a rate pick, mirroring the native path. A report whose trace
-    yields no frame is skipped; a pair left without a shape is removed (``drop_unresolved``)."""
+    Socorro exposes the stack as a column, so the counts reflect the sampled hits.
+    The installation count comes from the same query's cardinality facet."""
     logger.info("Get uuids (java) for {}-{}: started.".format(product, channel))
 
-    def handler(bid, sgn, cap, retracer, json, data):
-        if json.get("errors"):
-            logger.warning("SuperSearch errors on the java uuids of {} / {}: {}".format(
-                sgn, utils.get_buildid(bid), json["errors"]))
+    def handler(bid, sgn, hits, response, installs):
+        if response.get("errors"):
+            logger.warning("SuperSearch errors on the java uuids of %s / %s: %s",
+                           sgn, utils.get_buildid(bid), response["errors"])
             return
+        hits[sgn] = response["hits"]
+        count = response["facets"]["cardinality_install_time"]["value"]
+        installs[bid] = 1 if count == 0 else count
+
+    def add_protos(protos, hits, retracer):
         shapes = {}
-        for hit in json["hits"]:
+        for hit in hits:
             text = hit.get("java_stack_trace")
             proto = java_proto(text, retraced=r8.retrace_text(retracer, text))
             if not proto:
@@ -970,46 +966,39 @@ def get_uuids_java(product, signatures, search_date, channel, cap):
                 shapes[proto][0] += 1
             else:
                 shapes[proto] = [1, hit["uuid"]]
-        protos = data[sgn]["protos"][bid]
         ranked = sorted(shapes.items(), key=lambda kv: -kv[1][0])
         for proto, (count, uuid) in ranked[:cap]:
             protos.append({"proto": proto, "count": count, "uuid": uuid})
-        installs = json["facets"]["cardinality_install_time"]["value"]
-        data[sgn]["installs"][bid] = 1 if installs == 0 else installs
 
     base_params = {
         "product": product,
         "release_channel": utils.get_search_channel(channel),
         "date": search_date,
-        "build_id": "",
-        "signature": "",
         "_columns": ["uuid", "java_stack_trace"],
         "_results_number": max(4 * cap, 20),
         "_facets": "_cardinality.install_time",
     }
 
-    sgns_by_bids = utils.get_sgns_by_bids(signatures)
-    for bid, all_signatures in sgns_by_bids.items():
-        # Shapes from the DEOBFUSCATED stack (`r8`, one mapping per build): R8 renames
-        # classes per build, and an obfuscated shape would neither name our frames nor match
-        # the same site on the next build (`proto_already_analyzed`).
-        _, retracer = r8.retracer_for(product, channel, utils.get_buildid(bid))
-        queries = []
-        for sgn in all_signatures:
-            params = copy.deepcopy(base_params)
-            params["build_id"] = utils.get_buildid(bid)
-            params["signature"] = "=" + sgn
-            queries.append(
-                Query(
-                    socorro.SuperSearch.URL,
-                    params=params,
-                    handler=functools.partial(handler, bid, sgn, cap, retracer),
-                    handlerdata=signatures,
-                )
+    for bid, build_signatures in utils.get_sgns_by_bids(signatures).items():
+        buildid = utils.get_buildid(bid)
+        hits = {}
+        queries = {
+            sgn: Query(
+                socorro.SuperSearch.URL,
+                params=dict(base_params, build_id=buildid, signature="=" + sgn),
+                handler=functools.partial(handler, bid, sgn, hits),
+                handlerdata=signatures[sgn]["installs"],
             )
-
-        _search_each(bid, signatures, all_signatures, queries,
-                     dict(zip(all_signatures, queries)).get)
+            for sgn in build_signatures
+        }
+        _search_each(bid, signatures, build_signatures, queries.values(), queries.get,
+                     discard=lambda sgn: hits.pop(sgn, None))
+        if not any(hits.values()):
+            continue
+        traces = (hit.get("java_stack_trace") for sgn_hits in hits.values() for hit in sgn_hits)
+        _, retracer = r8.retracer_for(product, channel, buildid, traces=traces)
+        for sgn, sgn_hits in hits.items():
+            add_protos(signatures[sgn]["protos"][bid], sgn_hits, retracer)
 
     drop_unresolved(signatures, product, channel, "Java report")
     logger.info("Get uuids (java) for {}-{}: finished.".format(product, channel))

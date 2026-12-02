@@ -1,6 +1,3 @@
-# compiler: R8
-# compiler_version: 9.5.29
-# min_api: 26
 # {"id":"com.android.tools.r8.mapping","version":"2.2"}
 mozilla.components.browser.engine.gecko.GeckoEngine -> a.b:
 # {"id":"sourceFile","fileName":"GeckoEngine.kt"}

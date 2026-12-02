@@ -159,7 +159,6 @@ _JAVA_RETRACED_SYSTEM_SECTION = (
 )
 
 
-# Keep the channel and stack variants in memory across runs.
 @functools.lru_cache(maxsize=32)
 def _system_prompt(channel: str | None = None, java: bool = False,
                    lines_trusted: bool = False) -> str:
@@ -2693,7 +2692,6 @@ def build_options(
     # adds the file+method rule to four of the five roles; a native crash renders both
     # byte-identically to before.
     java = bool(crash.get("java"))
-    # Retraced from the build's R8 mapping: source lines, only the JVM tool hints remain.
     lines_trusted = java and bool(crash.get("line_numbers_trusted", False))
     kwargs = dict(
         system_prompt=_system_prompt(channel, java, lines_trusted),

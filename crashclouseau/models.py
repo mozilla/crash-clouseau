@@ -1622,8 +1622,7 @@ def _cluster_dossiers(signatureid, protohash, channel, product=None):
         .join(sib, Dossier.uuidid == sib.id)
         .join(sib_build, sib_build.id == sib.buildid)
         .filter(
-            # Only retraced shapes can span signatures. Use the sibling alias so
-            # the EXISTS correlates to this query when nested inside the sweep.
+            # Correlate the EXISTS to the sibling alias when nested in the sweep.
             or_(sib.signatureid == signatureid,
                 db.select(R8Proto.protohash).where(R8Proto.protohash == sib.protohash).exists()),
             sib.protohash == protohash,
@@ -1828,8 +1827,8 @@ class UUID(db.Model):
 
     @staticmethod
     def proto_already_analyzed(uuid):
-        """True if a UUID in the same cluster already has a DONE dossier. A cluster uses the
-        protohash and signature, with retraced Java shapes matching across signatures. Lets the
+        """Return whether a crash in the same cluster has a qualifying dossier.
+        For retraced Java shapes, the cluster key omits the signature. Lets the
         evidence agent run ONCE per proto-signature cluster instead of once per crash
         uuid: the same crash recurring on a newer nightly build (a different uuid, same
         proto) is not worth paying to re-triage. Deliberately ignores ``buildid`` (dedup
@@ -2340,14 +2339,11 @@ class Score(db.Model):
         return res
 
 
-# A Java proto-signature computed on a RETRACED stack (`datacollector.java_proto`).
 R8_PROTO_PREFIX = "r8 | "
 
 
 class R8Stack(db.Model):
-    """A stored Java stack retraced from its build's R8 mapping (``r8``): its line numbers are
-    source lines, whatever ``java.trust_line_numbers`` says, except at the ``ambiguous``
-    stack positions (comma-separated), where the mapping names several candidates."""
+    """Retrace metadata for a stored Java stack, including ambiguous frame positions."""
 
     __tablename__ = "r8_stacks"
 
@@ -2358,8 +2354,7 @@ class R8Stack(db.Model):
 
     @staticmethod
     def set(uuidid, task, ambiguous=()):
-        """Record the mapping's build task (and the ambiguous stack positions) for *uuidid*'s
-        Java stack, or clear it (task None)."""
+        """Store the build task and ambiguous positions, or clear them when task is absent."""
         row = db.session.get(R8Stack, uuidid)
         positions = ",".join(str(p) for p in sorted(ambiguous))
         if task and row is None:
@@ -2371,11 +2366,11 @@ class R8Stack(db.Model):
 
     @staticmethod
     def get(uuidid):
-        """The ambiguous stack positions of a retraced stack, or None when not retraced."""
+        """Return ambiguous frame positions, or None if retrace metadata is unavailable."""
         try:
             row = db.session.get(R8Stack, uuidid)
         except Exception:
-            # A DB without the table yet (`_ensure_tables` failed) reads as "not retraced".
+            # Clear the failed transaction before continuing without retrace metadata.
             logger.warning("Cannot read r8_stacks", exc_info=True)
             db.session.rollback()
             return None
@@ -2385,8 +2380,7 @@ class R8Stack(db.Model):
 
 
 class R8Proto(db.Model):
-    """A proto-signature hash computed on a retraced Java stack: the same shape on every build,
-    so its cluster (``_cluster_dossiers``) spans R8's per-build Socorro signatures."""
+    """Marks protohashes that can match across Socorro signatures in a cluster."""
 
     __tablename__ = "r8_protos"
 
@@ -2558,8 +2552,7 @@ class CrashStack(db.Model):
         is_java = uuid_info["java"]
         # Derived at read time from the pref rather than stored, so flipping
         # `java.trust_line_numbers` re-labels history consistently. A native stack's lines are
-        # always trusted (the compiler-drift caveat is the prompt's, not this flag's), and so
-        # are a Java stack's once retraced from its R8 mapping.
+        # always trusted. Retraced Java stacks default to trusted, with per-frame exceptions.
         positions = R8Stack.get(uuidid) if is_java else None
         retraced = positions is not None
         ambiguous = positions or ()
@@ -2595,7 +2588,6 @@ class CrashStack(db.Model):
             url, filename = utils.get_file_url(
                 repo_url, frame.filename, frame.node, frame.line, frame.original
             )
-            # A position the R8 mapping left ambiguous is not a source line.
             frame_trusted = line_trusted and frame.stackpos not in ambiguous
             if not frame_trusted and url and frame.filename and frame.node:
                 # No `#l<line>` anchor onto a line the frame does not really point at.

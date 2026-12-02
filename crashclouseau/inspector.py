@@ -56,8 +56,9 @@ def git2hg(git_hash):
 
 
 def get_crash_data(uuid, download=True):
-    """Get the crash data from Socorro, Fenix Java stacks deobfuscated (``r8``; ``download``
-    False only uses a mapping already cached)."""
+    """Fetch the Socorro crash and retrace eligible Java stacks.
+
+    ``download=False`` restricts mapping lookup to cached mappings."""
     data = socorro.ProcessedCrash.get_processed(uuid)
     return r8.deobfuscate(data[uuid], download=download)
 
@@ -102,7 +103,6 @@ def get_crash_info(
     the single-worker web dyno, killed by the router at 30 s) can spend on it."""
     res = {}
     java_st = data.get("java_stack_trace")
-    # A stack retraced from its build's R8 mapping (`r8.deobfuscate`) has source lines.
     r8_task = data.get("r8_mapping_task")
     jframes, files = java.inspect_java_stacktrace(
         java_st, chgset, java_exception=data.get("java_exception"), channel=channel,

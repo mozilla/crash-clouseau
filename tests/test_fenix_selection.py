@@ -26,6 +26,8 @@ from datetime import datetime, timezone
 from types import SimpleNamespace
 from unittest import mock
 
+import requests
+
 os.environ.setdefault("DATABASE_URL", "sqlite://")
 os.environ.setdefault("REDIS_URL", "redis://localhost:6379/0")
 
@@ -97,6 +99,7 @@ def _fake_search(respond):
     (one query) and ``queries=[Query(...)]`` -- answering each with ``respond(params)``."""
     class FakeSearch:
         URL = "https://crash-stats.mozilla.org/api/SuperSearch/"
+        results = ()
 
         def __init__(self, params=None, handler=None, handlerdata=None, queries=None):
             self._calls = [(q.params, q.handler, q.handlerdata) for q in (queries or [])]
@@ -325,11 +328,14 @@ def _hits(*traces):
     return [{"uuid": "u-%d" % i, "java_stack_trace": t} for i, t in enumerate(traces)]
 
 
+def _java_response(hits, installs=3):
+    return {"hits": hits, "facets": {"cardinality_install_time": {"value": installs}}}
+
+
 class TestGetUuidsJava(unittest.TestCase):
     EXC = "javax.crypto.IllegalBlockSizeException"
 
     def setUp(self):
-        # No R8 mapping (pre-obfuscation builds): shapes from Socorro's text as before.
         self.retracer = self.enterContext(mock.patch.object(
             dc.r8, "retracer_for", return_value=(None, None)))
 
@@ -345,20 +351,28 @@ class TestGetUuidsJava(unittest.TestCase):
         self.assertEqual(proto, f"r8 | java.lang.IllegalStateException: {message} | "
                                 f"{class_name}.run(Site.kt)")
         self.assertEqual(self.retracer.call_args.args, ("Fenix", "nightly", BIDS[-1]))
+        self.assertEqual(list(self.retracer.call_args.kwargs["traces"]), [trace])
+
+    @staticmethod
+    def _signatures(hits, bids=(NEWEST,)):
+        return {sgn: {"bids": dict.fromkeys(bids, len(reports)),
+                      "protos": {bid: [] for bid in bids},
+                      "installs": dict.fromkeys(bids, 0)} for sgn, reports in hits.items()}
+
+    @staticmethod
+    def _collect(signatures, respond, cap=5):
+        with mock.patch.object(dc.socorro, "SuperSearch", _fake_search(respond)):
+            dc.get_uuids_java("Fenix", signatures, ">=2026-09-01", "nightly", cap)
 
     def _fetch(self, hits, cap, installs=3, bids=(NEWEST,)):
         seen = []
 
         def respond(params):
             seen.append(params)
-            return {"errors": [], "hits": hits,
-                    "facets": {"cardinality_install_time": {"value": installs}}}
+            return _java_response(hits, installs)
 
-        signatures = {JAVA_RISING: {"bids": {b: len(hits) for b in bids},
-                                    "protos": {b: [] for b in bids},
-                                    "installs": {b: 0 for b in bids}}}
-        with mock.patch.object(dc.socorro, "SuperSearch", _fake_search(respond)):
-            dc.get_uuids_java("Fenix", signatures, ">=2026-09-01", "nightly", cap)
+        signatures = self._signatures({JAVA_RISING: hits}, bids)
+        self._collect(signatures, respond, cap)
         return signatures, seen
 
     def test_one_query_per_pair_with_the_column_read(self):
@@ -404,6 +418,31 @@ class TestGetUuidsJava(unittest.TestCase):
         self.assertEqual(utils.hash(protos[previous][0]["proto"]),
                          utils.hash(protos[NEWEST][0]["proto"]))
 
+    def _two_traces(self):
+        return _trace("java.lang.OutOfMemoryError", _OOM), _trace(self.EXC, _KEYSTORE)
+
+    def test_one_mapping_lookup_for_every_stack_of_a_build(self):
+        first, second = self._two_traces()
+        hits = {JAVA: _hits(first), JAVA_RISING: _hits(second)}
+        signatures = self._signatures(hits)
+        self._collect(signatures, lambda params: _java_response(hits[params["signature"][1:]]))
+        self.retracer.assert_called_once()
+        self.assertCountEqual(self.retracer.call_args.kwargs["traces"], [first, second])
+        self.assertEqual({sgn: len(s["protos"][NEWEST]) for sgn, s in signatures.items()},
+                         {JAVA: 1, JAVA_RISING: 1})
+
+    def test_a_refused_retry_leaves_its_signature_without_shapes(self):
+        first, second = self._two_traces()
+        hits = {JAVA: _hits(first), JAVA_RISING: _hits(second)}
+        signatures = self._signatures(hits)
+        refusal = requests.HTTPError(response=SimpleNamespace(status_code=406))
+        # JAVA responded before the batch failed, then its individual retry was refused.
+        respond = mock.Mock(side_effect=[_java_response(hits[JAVA]), refusal,
+                                         refusal, _java_response(hits[JAVA_RISING])])
+        self._collect(signatures, respond)
+        self.assertEqual(list(signatures), [JAVA_RISING])
+        self.assertEqual(list(self.retracer.call_args.kwargs["traces"]), [second])
+
     def test_a_pair_with_no_readable_trace_is_removed(self):
         signatures, _ = self._fetch(_hits(None, "java.lang.OutOfMemoryError\n"), cap=5)
         self.assertEqual(signatures, {})
@@ -412,10 +451,10 @@ class TestGetUuidsJava(unittest.TestCase):
         def respond(params):
             return {"errors": ["boom"], "hits": [], "facets": {}}
 
-        signatures = {JAVA: {"bids": {NEWEST: 3}, "protos": {NEWEST: []}, "installs": {NEWEST: 0}}}
-        with mock.patch.object(dc.socorro, "SuperSearch", _fake_search(respond)):
-            dc.get_uuids_java("Fenix", signatures, ">=2026-09-01", "nightly", 5)
+        signatures = self._signatures({JAVA: _hits(_trace(self.EXC, _KEYSTORE))})
+        self._collect(signatures, respond)
         self.assertEqual(signatures, {})
+        self.retracer.assert_not_called()
 
 
 class TestAKeptPairWithNoReportIsRewritten(unittest.TestCase):

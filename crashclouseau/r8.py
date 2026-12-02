@@ -2,11 +2,9 @@
 # License, v. 2.0. If a copy of the MPL was not distributed with this file,
 # You can obtain one at http://mozilla.org/MPL/2.0/.
 
-"""Fenix Java stacks rebuilt from the build's R8 ``mapping.txt`` (bug 2095548).
+"""Retrace Fenix Java stacks with their build's R8 mapping (bug 2095548).
 
-The mapping is the ``public/build/mapping.txt`` artifact of the ``build-apk-fenix-*`` task
-behind the indexed signing task (``tcindex``). Retracing is ``rs-retrace``, byte-identical
-to R8's ``retrace`` on 30,554 stacks (``spike/r8``).
+The indexed signing task points to the build task that publishes ``public/build/mapping.txt``.
 """
 
 from dataclasses import dataclass
@@ -30,24 +28,18 @@ PRODUCTS = tcindex.PRODUCTS
 MAPPING_ARTIFACT = "public/build/mapping.txt"
 CACHE_DIR = os.environ.get("CLOUSEAU_R8_CACHE", "") or os.path.join(
     tempfile.gettempdir(), "clouseau-r8")
-# Keep several compressed mappings (~17 MB each) on disk and one retracer (~86 MB) in memory.
 DISK_MAX = int(os.environ.get("CLOUSEAU_R8_DISK_MAX") or 32)
-# Mappings are 17 MB gzipped (221 MB plain): anything far above is not one.
 MAX_DOWNLOAD = 100 * 1024 * 1024
 DOWNLOAD_TIMEOUT = (10, 60)
-# Wall clock for one download (the read timeout above is per chunk): ~2.5 s when healthy.
+# Check the elapsed time between chunks, in addition to the request's read timeout.
 DOWNLOAD_DEADLINE = 90
-# A build without a mapping is asked again after this long (a transient failure looks alike).
 MISS_TTL = 3600
 END_RETRY = 60
 
 _LOCK = threading.Lock()
-_loaded = (None, None)  # task ID and retracer
+_loaded = (None, frozenset(), None)  # task ID, classes kept, retracer
 _BUILDS = {}  # (channel, buildid) -> _Build
 _MISSES = {}  # (channel, buildid) -> retry deadline
-
-
-# ------------------------------------------------------------------ finding the mapping
 
 
 @dataclass(slots=True)
@@ -76,7 +68,7 @@ def _get_json(url):
 
 
 def _resolve_build(channel, buildid):
-    """The ``_Build`` of (channel, buildid) from TaskCluster, or None."""
+    """Find the APK build task through the indexed signing task."""
     served = tcindex._served(channel, "Fenix")
     if served is None or not re.match(r"^\d{14}$", buildid or ""):
         return None
@@ -98,7 +90,7 @@ def _resolve_build(channel, buildid):
 
 
 def _build_end(task_id):
-    """When the build task's last run resolved, or None (not read, or not resolved)."""
+    """Return the last run's resolution time if available."""
     status = _get_json("{}/task/{}/status".format(tcindex.QUEUE, task_id)) or {}
     runs = (status.get("status") or {}).get("runs") or []
     resolved = (runs[-1].get("resolved") if runs else None) or ""
@@ -106,7 +98,7 @@ def _build_end(task_id):
 
 
 def _version_code_fits(build, version_code, download):
-    """Gradle's versionCode hour must fall between the push hour and the build's end."""
+    """If the versionCode encodes an hour, require it to fall within the build window."""
     hour = version_code_hour(version_code)
     if hour is None:
         return True
@@ -175,11 +167,21 @@ def _evict(cache_dir):
         path.unlink(missing_ok=True)
 
 
-def _load(task_id, download=True):
-    """Load a mapping from memory, disk, or Taskcluster."""
-    global _loaded
-    if task_id == _loaded[0]:
-        return _loaded[1]
+def trace_classes(traces):
+    """Collect frame classes from each readable trace."""
+    classes = set()
+    for trace in traces:
+        if not trace:
+            continue
+        try:
+            classes |= rs_retrace.trace_classes(trace)
+        except Exception:
+            logger.warning("r8: the classes of a stack trace were not read", exc_info=True)
+    return frozenset(classes)
+
+
+def _load_mapping(task_id, classes, download):
+    """Load a mapping from disk or Taskcluster, keeping members for *classes*."""
     cache_dir = Path(CACHE_DIR)
     path = cache_dir / (task_id + ".mapping.gz")
     if not path.exists():
@@ -189,45 +191,56 @@ def _load(task_id, download=True):
         if not _download(task_id, path):
             return None
         _evict(cache_dir)
-    # Loading from a file uses much less memory than passing decompressed bytes.
+    # Pass a path so Python does not hold the entire decompressed mapping in memory.
     try:
         with gzip.open(path, "rb") as src, tempfile.NamedTemporaryFile(
                 dir=cache_dir, suffix=".txt", delete_on_close=False) as plain:
             os.utime(src.fileno())
             shutil.copyfileobj(src, plain, 1 << 20)
             plain.close()
-            retracer = rs_retrace.Retracer(Path(plain.name))
+            return rs_retrace.Retracer(Path(plain.name), classes=classes)
     except (EOFError, ValueError, gzip.BadGzipFile, zlib.error) as exc:
         logger.warning("r8: mapping of %s unreadable: %s", task_id, exc)
         path.unlink(missing_ok=True)
         return None
-    _loaded = (task_id, retracer)
-    return retracer
 
 
-def retracer_for(product, channel, buildid, version_code=None, download=True):
-    """``(build task id, Retracer)`` for a Fenix build, or ``(None, None)``; never raises.
+def retracer_for(product, channel, buildid, version_code=None, download=True, traces=()):
+    """Return the build task ID and retracer, or ``(None, None)``.
 
-    The BUILD is cached (its task, its versionCode window); each REPORT's versionCode is
-    checked against it, so one report can neither warm nor poison the build for the others.
-    ``download`` False makes no network call at all (a web request's title)."""
+    The in-memory retracer retains members for classes seen across requests for its task.
+    ``download=False`` uses the in-memory or disk cache."""
+    global _loaded
     if product not in PRODUCTS or not config.java_retrace():
         return None, None
     key = (channel, str(buildid or ""))
     try:
+        classes = trace_classes(traces)
         with _LOCK:
-            if download and time.monotonic() < _MISSES.get(key, 0):
-                return None, None
+            deadline = _MISSES.get(key)
+            cooling_down = download and deadline is not None and time.monotonic() < deadline
             build = _BUILDS.get(key)
-            if build is None and download:
+            if build is None:
+                if not download or cooling_down:
+                    return None, None
                 build = _resolve_build(channel, key[1])
                 if build is not None:
                     _BUILDS[key] = build
             if build is not None:
+                cached_task, cached_classes, cached_retracer = _loaded
+                same_task = build.task == cached_task
+                warm = same_task and classes <= cached_classes
+                if cooling_down and not warm:
+                    return None, None
                 if not _version_code_fits(build, version_code, download):
                     return None, None
-                retracer = _load(build.task, download)
+                if warm:
+                    return build.task, cached_retracer
+                if same_task:
+                    classes |= cached_classes
+                retracer = _load_mapping(build.task, classes, download)
                 if retracer is not None:
+                    _loaded = (build.task, classes, retracer)
                     _MISSES.pop(key, None)
                     return build.task, retracer
             if download:
@@ -237,15 +250,12 @@ def retracer_for(product, channel, buildid, version_code=None, download=True):
     return None, None
 
 
-# ------------------------------------------------------------------ retracing
-
-
 _FRAME = re.compile(r"^\s*(<OR>\s+)?at (\S+)\.([^.\s(]+)\((.*)\)\s*$")
 
 
 def _render_frame(frame):
     module, function = frame.get("module") or "", frame.get("function") or ""
-    # Socorro can put the complete dotted name in module.
+    # A frame with an empty function can carry the full class and method in module.
     name = module if not function and "." in module else f"{module}.{function}"
     line = frame.get("lineno")
     filename = frame.get("filename") or "Unknown Source"
@@ -277,10 +287,7 @@ def _parse_frame(line):
 
 
 def _retrace_value(retracer, value):
-    """One ``java_exception`` value retraced; frames R8 leaves alone are kept verbatim.
-
-    R8 streams line by line, so the output for frames 0..k extends the one for 0..k-1: what
-    a frame adds is exactly its own lines (a frame may become several, or none)."""
+    """Retrace one exception value while preserving its frame metadata where possible."""
     st = value.get("stacktrace") or {}
     module = value.get("module") or st.get("module") or ""
     typ = value.get("type") or st.get("type") or ""
@@ -291,6 +298,7 @@ def _retrace_value(retracer, value):
     for frame in st.get("frames") or ():
         line = _render_frame(frame)
         trace += "\n" + line
+        # Retrace the prefix to keep context, then attribute its new lines to this frame.
         cur = retracer.retrace(trace).splitlines()
         if cur[:len(prev)] != prev:
             raise ValueError("retrace output is not a prefix")
@@ -332,10 +340,15 @@ def retrace_text(retracer, text):
         return None
 
 
+def _exception_frames(java_exception):
+    """Render the structured frames for class collection before retracing."""
+    values = ((java_exception or {}).get("exception") or {}).get("values") or ()
+    return "\n".join(_render_frame(frame) for value in values
+                     for frame in (value.get("stacktrace") or {}).get("frames") or ())
+
+
 def retrace_exception(retracer, java_exception):
-    """Socorro's ``java_exception`` with every value retraced (order kept: cause first) and
-    ``r8_retraced`` set: its lines are source lines, including the frames R8 left alone
-    (framework and library code it never rewrote)."""
+    """Retrace each exception value in input order and mark the result as retraced."""
     exception = java_exception["exception"]
     values = [_retrace_value(retracer, value) for value in exception.get("values") or ()]
     return dict(java_exception, exception=dict(exception, values=values), r8_retraced=True)
@@ -346,7 +359,7 @@ def retraced(raw_crash):
     return bool((raw_crash or {}).get("r8_mapping_task"))
 
 
-# ------------------------------------------------------------------ Socorro's signature
+# Java signature rules
 
 
 _JAVA_LINE_NUMBER = re.compile(r"\.java\:\d+\)$")
@@ -359,7 +372,7 @@ def _join(sep, parts):
 
 
 def _java_signature_parts(text):
-    """Socorro's signature and the description it kept, or None for empty text."""
+    """Return the reconstructed signature and its retained message, or None."""
     lines = (text or "").splitlines()
     if not lines:
         return None
@@ -376,20 +389,20 @@ def _java_signature_parts(text):
 
 
 def java_signature(text):
-    """Socorro's ``JavaSignatureTool`` on a ``java_stack_trace`` text."""
+    """Reconstruct the Java signature from stack text."""
     parts = _java_signature_parts(text)
     return parts[0] if parts else None
 
 
 def java_exception_head(retraced_header, original):
-    """Combine the retraced class with the message Socorro kept on the original trace."""
+    """Use the original trace to decide whether the message fits the signature limit."""
     cls = retraced_header.partition(":")[0].strip()
     parts = _java_signature_parts(original)
     return _join(": ", (cls, parts[1] if parts else ""))
 
 
 def java_exception_signature(java_exception):
-    """Socorro's ``JavaExceptionSignatureTool`` (used when there is no text)."""
+    """Reconstruct the Java signature from the first structured exception value."""
     values = ((java_exception or {}).get("exception") or {}).get("values") or []
     st = (values[0].get("stacktrace") if values else None) or {}
     if not st:
@@ -410,14 +423,11 @@ def _signature_of(text, java_exception):
     return java_signature(text) if text else java_exception_signature(java_exception)
 
 
-# ------------------------------------------------------------------ entry points
-
-
 def deobfuscate(data, download=True):
-    """The processed crash with its Java stacks retraced, or *data* itself when not
-    applicable. The originals stay under ``*_obfuscated``; ``deobfuscated_signature`` is
-    Socorro's signature rule on the retraced stack, set only when the same rule on the
-    original reproduces Socorro's ``signature``."""
+    """Retrace the processed crash and keep the original stacks under ``*_obfuscated``.
+
+    Set ``deobfuscated_signature`` only if the signature rule reproduces Socorro's
+    signature from the original stack. Return the original crash if retracing fails."""
     text, exc = data.get("java_stack_trace"), data.get("java_exception")
     applicable = (text or exc) and data.get("product") in PRODUCTS
     if not applicable or "r8_mapping_task" in data or not config.java_retrace():
@@ -425,7 +435,8 @@ def deobfuscate(data, download=True):
     try:
         task_id, retracer = retracer_for(data.get("product"), data.get("release_channel"),
                                          data.get("build"), data.get("application_build_id"),
-                                         download=download)
+                                         download=download,
+                                         traces=(text, exc and _exception_frames(exc)))
         if retracer is None:
             return data
         out = dict(data, r8_mapping_task=task_id)
@@ -445,10 +456,10 @@ def deobfuscate(data, download=True):
 
 
 def title_signature(signature, raw_crash=None, uuid=None, product=None):
-    """The signature a bug TITLE shows: the deobfuscated one of this crash when there is
-    one, else *signature* (``cf_crash_signature`` always keeps Socorro's). Looked up with no
-    mapping download (a web preview has 30 s): the filer runs where the analysis just
-    retraced this crash, a cold web dyno shows Socorro's signature."""
+    """Prefer the matching crash's retraced signature for the title.
+
+    The lookup uses cached mappings. The callers keep the original signature in
+    ``cf_crash_signature``."""
     raw = raw_crash
     if raw is None and uuid and product in PRODUCTS and config.java_retrace():
         from . import inspector

@@ -1170,7 +1170,7 @@ def _minimal_seed(uuid, uuid_info, esc):
     frames = stored or _frames_from_dump(raw)
     frames = frames[: config.get_agent_max_seed_frames()]
     java = bool((uuid_info or {}).get("java")) or _is_java_report(raw)
-    # Retraced lines are source lines: the stored stack's own flag, else the report's.
+    # Use the retrace flag from the source that supplied the frames.
     retraced = bool((_info or {}).get("r8_retraced")) if stored else r8.retraced(raw)
     line_numbers_trusted = (not java) or config.java_trust_line_numbers() or retraced
     info = {"signature": esc.signature, "product": esc.product, "channel": esc.channel}

@@ -2,8 +2,6 @@
 # License, v. 2.0. If a copy of the MPL was not distributed with this file,
 # You can obtain one at http://mozilla.org/MPL/2.0/.
 
-# A Fenix bug's TITLE carries the deobfuscated signature; `cf_crash_signature` keeps Socorro's.
-#   DATABASE_URL=sqlite:// uv run python -m unittest tests.test_r8_title
 import os
 
 os.environ.setdefault("DATABASE_URL", "sqlite://")
@@ -31,7 +29,6 @@ class TestTitle(unittest.TestCase):
             get.assert_not_called()
 
     def test_the_title_never_downloads(self):
-        # A web preview has 30 s: only a mapping already cached may serve the title.
         with mock.patch.object(inspector, "get_crash_data", return_value=RETRACED_CRASH) as get:
             self.assertEqual(r8.title_signature(SIGNATURE, uuid="u", product="Fenix"),
                              DEOBFUSCATED)

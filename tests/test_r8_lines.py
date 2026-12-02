@@ -2,9 +2,6 @@
 # License, v. 2.0. If a copy of the MPL was not distributed with this file,
 # You can obtain one at http://mozilla.org/MPL/2.0/.
 
-# A Java stack retraced from its build's R8 mapping has source lines: trusted per stack, whatever
-# `java.trust_line_numbers` says (bug 2095548).
-#   DATABASE_URL=sqlite:// uv run python -m unittest tests.test_r8_lines
 import os
 
 os.environ.setdefault("DATABASE_URL", "sqlite://")
@@ -37,7 +34,6 @@ class TestFrames(unittest.TestCase):
                                                      get_full_path=_no_path, retraced=True)
         self.assertTrue(all(f["line_trusted"] is True for f in frames))
         self.assertEqual(frames[0]["line"], 188)
-        # Trusted lines are scored by proximity: no method lookup in the source.
         locate.assert_not_called()
 
     def test_not_retraced_follows_the_pref(self):
@@ -78,7 +74,6 @@ class TestAmbiguous(unittest.TestCase):
             jframes, _ = java.inspect_java_stacktrace(None, "abc", java_exception=exc,
                                                       get_full_path=_no_path, retraced=True)
         self.assertEqual([f["line_trusted"] for f in jframes], [False, True])
-        # Its method is located in the source like an untrusted frame's.
         self.assertEqual([f["function"] for f in locate.call_args.args[0]], ["three"])
         self.assertFalse(java.exception_chain(exc, get_full_path=_no_path)[0][0][
             "line_trusted"])
@@ -103,8 +98,6 @@ class TestAmbiguous(unittest.TestCase):
         self.assertIn("GeckoEngine.kt:180", text)
 
 
-# Builds (and drops) its own few tables: a private sqlite database only. On Postgres the same
-# round trip runs against the full schema in `test_r8_cluster`.
 @unittest.skipUnless(db.engine.dialect.name == "sqlite", "creates and drops its own tables")
 class TestStored(unittest.TestCase):
     def setUp(self):
@@ -131,7 +124,6 @@ class TestStored(unittest.TestCase):
     def test_put_frames_records_and_clears(self):
         models.CrashStack.put_frames("u1", self._stack("T"), True)
         self.assertEqual(models.R8Stack.get(self.uuidid), set())
-        # Stored again without a mapping (kill switch, no artifact): no longer retraced.
         models.CrashStack.put_frames("u1", self._stack(None), True)
         self.assertIsNone(models.R8Stack.get(self.uuidid))
 

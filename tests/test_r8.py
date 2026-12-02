@@ -2,10 +2,7 @@
 # License, v. 2.0. If a copy of the MPL was not distributed with this file,
 # You can obtain one at http://mozilla.org/MPL/2.0/.
 
-# Fenix Java stacks deobfuscated from the build's R8 mapping (bug 2095548).
-#   DATABASE_URL=sqlite:// uv run python -m unittest tests.test_r8
-# `tests/r8/mapping.txt` is a hand-written R8 2.2 mapping; every expected stack below is what
-# R8's own `retrace` (r8 9.5.29) prints for it.
+# The fixture uses a hand-written R8 2.2 mapping.
 import os
 
 os.environ.setdefault("DATABASE_URL", "sqlite://")
@@ -76,6 +73,17 @@ class TestDeobfuscate(unittest.TestCase):
         self.assertEqual(out["java_stack_trace_obfuscated"], TEXT)
         self.assertEqual(out["r8_mapping_task"], "AhEev77iQBWW5ZPK0uszeA")
 
+    def test_the_classes_of_its_stacks_suffice(self):
+        task, _ = self.lookup.return_value
+        full = r8.deobfuscate(_crash())
+
+        def lookup(*args, traces, **kwargs):
+            return task, rs_retrace.Retracer(MAPPING, classes=r8.trace_classes(traces))
+
+        self.lookup.side_effect = lookup
+        self.assertEqual(r8.deobfuscate(_crash()), full)
+        self.assertNotEqual(full["java_stack_trace"], TEXT)
+
     def test_structured_frames(self):
         values = r8.deobfuscate(_crash())["java_exception"]["exception"]["values"]
         thrown = values[1]["stacktrace"]["frames"]
@@ -89,7 +97,6 @@ class TestDeobfuscate(unittest.TestCase):
             ("java.lang.reflect.Method", "invoke", -2),
         ])
         self.assertEqual(thrown[0]["filename"], "GeckoEngine.kt")
-        # A frame the mapping leaves alone is Socorro's dict, untouched.
         self.assertEqual(thrown[-1], NATIVE)
         cause = values[0]["stacktrace"]
         self.assertEqual((cause["module"], cause["type"]),
@@ -104,7 +111,6 @@ class TestDeobfuscate(unittest.TestCase):
         self.assertEqual(out["java_exception_obfuscated"], before["java_exception"])
 
     def test_signature_rule_must_reproduce_socorro(self):
-        # A signature Socorro post-processed (here: not the rule's output) gets no title.
         out = r8.deobfuscate(_crash(signature="OOM | small"))
         self.assertNotIn("deobfuscated_signature", out)
         self.assertIn("r8_mapping_task", out)
@@ -127,7 +133,6 @@ class TestDeobfuscate(unittest.TestCase):
             self.assertIs(r8.deobfuscate(data), data)
 
     def test_empty_function_frames(self):
-        # `CrashReporterUnableToRestoreException`: `cls.meth` in `module`, no `function`.
         exc = java_exception(exception_value("X", frame("a.b.d", "", "SourceFile", 6)))
         frames = r8.retrace_exception(self.retracer, exc)["exception"]["values"][0][
             "stacktrace"]["frames"]
@@ -167,8 +172,9 @@ class TestBuildTask(unittest.TestCase):
     GOOD, OTHER = "2016197311", "2016198631"  # 11-19 23:00 / 11-26 20:00
 
     def setUp(self):
-        self.enterContext(mock.patch.multiple(r8, _BUILDS={}, _MISSES={}))
-        self.load = self.enterContext(mock.patch.object(r8, "_load", return_value="R"))
+        self.enterContext(mock.patch.multiple(r8, _BUILDS={}, _MISSES={},
+                                              _loaded=(None, frozenset(), None)))
+        self.load = self.enterContext(mock.patch.object(r8, "_load_mapping", return_value="R"))
 
     def _lookup(self, version=None, *, download=True):
         return r8.retracer_for("Fenix", "nightly", self.BID, version, download=download)
@@ -203,7 +209,7 @@ class TestBuildTask(unittest.TestCase):
 
     def test_an_unknown_build_end_is_not_no_bound(self):
         r8._BUILDS[("nightly", self.BID)] = r8._Build("B", self.PUSHED)
-        early = "2016197231"  # 2026-11-19 13:00, before the push: refused outright
+        early = "2016197231"  # 2026-11-19 13:00, before the push.
         with mock.patch.object(r8.time, "monotonic", return_value=0) as clock, \
                 mock.patch.object(r8, "_build_end", side_effect=[None, self.END]) as end:
             self.assertEqual(self._lookup(early), (None, None))
@@ -235,7 +241,7 @@ class TestBuildTask(unittest.TestCase):
         resolve.assert_not_called()
         r8._BUILDS[("nightly", self.BID)] = r8._Build("B", self.PUSHED, self.END)
         self.assertEqual(self._lookup(self.GOOD, download=False), ("B", "R"))
-        self.load.assert_called_with("B", False)
+        self.load.assert_called_with("B", frozenset(), False)
 
     def test_version_code_hour(self):
         self.assertEqual(str(r8.version_code_hour(self.GOOD)), "2026-11-19 23:00:00+00:00")
@@ -261,17 +267,61 @@ class TestDownload(unittest.TestCase):
             with self.assertRaises(ValueError):
                 r8._copy([b"a", b"b"], BytesIO(), deadline=5)
 
+
+class TestMappingCache(unittest.TestCase):
+    CAUSE = "pb4\n\tat pb4.<init>(SourceFile:2)"
+
+    def setUp(self):
+        cache_dir = Path(self.enterContext(TemporaryDirectory()))
+        builds = {("nightly", "1"): r8._Build("A", None),
+                  ("nightly", "2"): r8._Build("B", None)}
+        self.enterContext(mock.patch.multiple(r8, CACHE_DIR=cache_dir, _BUILDS=builds,
+                                              _MISSES={}, _loaded=(None, frozenset(), None)))
+        self.download = self.enterContext(mock.patch.object(r8, "_download", return_value=False))
+        self.mapping = cache_dir / "A.mapping.gz"
+        self.mapping.write_bytes(gzip.compress(MAPPING.read_bytes()))
+
+    def _lookup(self, *traces, build="1", download=False):
+        _, retracer = r8.retracer_for("Fenix", "nightly", build, traces=traces, download=download)
+        return retracer
+
     def test_disk_mapping_is_loaded_once_without_a_download(self):
-        with TemporaryDirectory() as d, \
-                mock.patch.multiple(r8, CACHE_DIR=d, _loaded=(None, None)), \
-                mock.patch.object(r8, "_download") as download:
-            mapping = Path(d) / "B.mapping.gz"
-            mapping.write_bytes(gzip.compress(MAPPING.read_bytes()))
-            retracer = r8._load("B", download=False)
-            self.assertIn("GeckoEngine.kt:188", retracer.retrace(TEXT))
-            self.assertIs(r8._load("B"), retracer)
-            self.assertEqual(list(Path(d).iterdir()), [mapping])
-            download.assert_not_called()
+        retracer = self._lookup(TEXT)
+        self.assertIn("GeckoEngine.kt:188", retracer.retrace(TEXT))
+        self.assertIs(self._lookup(TEXT), retracer)
+        self.assertEqual(list(self.mapping.parent.iterdir()), [self.mapping])
+        self.download.assert_not_called()
+
+    def test_expanding_a_mapping_keeps_its_previous_classes(self):
+        initial = self._lookup(TEXT)
+        self.assertNotIn("Exceptions.common.kt:23", initial.retrace(self.CAUSE))
+        expanded = self._lookup(self.CAUSE)
+        self.assertIn("Exceptions.common.kt:23", expanded.retrace(self.CAUSE))
+        self.assertIs(self._lookup(TEXT), expanded)
+        self.assertIn("GeckoEngine.kt:188", expanded.retrace(TEXT))
+
+    def test_a_miss_keeps_the_loaded_retracer(self):
+        retracer = self._lookup(TEXT)
+        self.mapping.unlink()
+        self.assertIsNone(self._lookup(TEXT, build="2"))
+        self.assertIs(self._lookup(TEXT), retracer)
+
+    def test_warm_hits_preserve_the_download_cooldown(self):
+        retracer = self._lookup(TEXT)
+        self.mapping.unlink()
+        with mock.patch.object(r8.time, "monotonic", return_value=0) as clock:
+            self.assertIsNone(self._lookup(self.CAUSE, download=True))
+            self.assertIs(self._lookup(TEXT, download=True), retracer)
+            self.assertIsNone(self._lookup(self.CAUSE, download=True))
+            self.download.assert_called_once()
+            clock.return_value += r8.MISS_TTL
+            self.assertIsNone(self._lookup(self.CAUSE, download=True))
+            self.assertEqual(self.download.call_count, 2)
+
+    def test_unreadable_or_missing_traces_do_not_hide_readable_traces(self):
+        unreadable = "java.lang.IllegalStateException: \ud800\n\tat pb4.<init>(SourceFile:2)"
+        retracer = self._lookup(unreadable, None, "", TEXT)
+        self.assertIn("GeckoEngine.kt:188", retracer.retrace(TEXT))
 
 
 if __name__ == "__main__":

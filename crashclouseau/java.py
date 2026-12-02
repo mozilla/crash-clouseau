@@ -175,7 +175,7 @@ def _frames_from_text(st, node, trusted):
     lines = (x.strip() for x in st.split("\n"))
     for line in (x for x in lines if x.startswith(("at ", "<OR>"))):
         if line.startswith("<OR>"):
-            # A retraced alternative (`r8`): the frame above it is ambiguous.
+            # Keep the primary frame and mark its line untrusted when alternatives follow.
             if frames:
                 frames[-1]["line_trusted"] = False
             continue
@@ -325,8 +325,8 @@ def inspect_java_stacktrace(
     ``get_full_path`` defaults to ``models.File.get_full_path`` at CALL time (tests inject a
     stub or patch the model). ``locate_methods`` False skips the hg-edge source reads behind
     ``method_lines`` altogether (``_locate_methods``): the method rung is a refinement of the
-    score, and a caller answering a web request cannot afford up to 20 s of it. ``retraced``
-    (the stack was rebuilt from the build's R8 mapping, ``r8``) makes the lines trusted."""
+    score, and a caller answering a web request cannot afford up to 20 s of it.
+    ``retraced=True`` trusts frame lines except where the stack records alternatives."""
     if get_full_path is None:
         get_full_path = models.File.get_full_path
     trusted = config.java_trust_line_numbers() or retraced
@@ -336,8 +336,6 @@ def inspect_java_stacktrace(
             return [], set()
         frames, raw = _frames_from_text(st, node, trusted)
     files, resolved = _resolve_files(frames, raw, get_full_path)
-    # Only frames whose line cannot be used need their method span: all of them, or a
-    # retraced stack's ambiguous ones.
     if locate_methods:
         untrusted = [f for f in frames if not f["line_trusted"]]
         if untrusted:
