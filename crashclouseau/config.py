@@ -1564,8 +1564,9 @@ def get_agent_version_rates():
 
 
 def get_version_step():
-    """Release version-step scope, thresholds, scan ages, and record-only prefixes."""
+    """Settings for comparing consecutive major versions."""
     a = get_agent().get("version_step", {})
+    p = a.get("pings", {})
     return {
         "enabled": _env_bool("VERSION_STEP_ENABLED", a.get("enabled", True)),
         "products": list(a.get("products", ["Firefox"])),
@@ -1577,6 +1578,13 @@ def get_version_step():
         "last_day": int(a.get("last_day", 14)),
         "facets_size": int(a.get("facets_size", 4000)),
         "record_only_prefixes": list(a.get("record_only_prefixes", ["OOM |"])),
+        "pings": {
+            "enabled": _env_bool("VERSION_STEP_PINGS_ENABLED", p.get("enabled", True)),
+            "z_min": float(p.get("z_min", 5.0)),
+            "ratio": float(p.get("ratio", 2.0)),
+            "min_clients": int(p.get("min_clients", 100)),
+            "min_units": int(p.get("min_units", 3)),
+        },
     }
 
 

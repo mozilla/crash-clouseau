@@ -10,7 +10,7 @@ Compare the current major's first days with the previous major's release period.
 import math
 from datetime import datetime, timedelta, timezone
 
-from . import config, sigage, spikes, utils
+from . import config, crashpings, sigage, spikes, utils
 from .logger import logger
 
 # Infer release days from each major's share of channel reports.
@@ -234,10 +234,16 @@ def scan(product, channel, today=None, cfg=None):
     if before is None or now is None:
         return None
     fires = score(before, now, cfg["z_min"], cfg["ratio"], cfg["min_installs"])
+    spans = {prev: (days[prev], days[cur]), cur: (days[cur], today)}
+    pcfg = cfg.get("pings") or {}
+    if product == "Firefox" and pcfg.get("enabled"):
+        step = crashpings.version_step(channel, cur, prev, days[cur], days[prev], today, pcfg)
+        if step is not None:
+            out["pings"] = {k: v for k, v in step.items() if k != "fires"}
+            fires = merge_pings(fires, step, product, channel, spans, before, now)
     out.update(installs=now["installs"], from_installs=before["installs"], fires=fires)
     if not fires:
         return out
-    spans = {prev: (days[prev], days[cur]), cur: (days[cur], today)}
     all_daily = {m: daily_installs(product, channel, m, *span)
                  for m, span in spans.items()}
     by_version = _query_params(product, channel, days[cur], today, cur)
@@ -250,7 +256,7 @@ def scan(product, channel, today=None, cfg=None):
         fire["concurrent"] = concurrent(fire["from_installs"], before["installs"], same, during,
                                         cfg["ratio"])
         sig_versions = (_versions(dict(by_version, signature=["=" + fire["signature"]]))
-                        if all_versions is not None else None)
+                        if all_versions is not None and fire["from_installs"] else None)
         fire["version"] = (carrier_version(sig_versions, all_versions, fire["from_installs"],
                                            before["installs"], cfg["z_min"], cfg["ratio"])
                            if sig_versions is not None else None)
@@ -262,9 +268,43 @@ def scan(product, channel, today=None, cfg=None):
     return out
 
 
+def merge_pings(fires, step, product, channel, spans, before, now):
+    """Attach crash-ping facts to Socorro fires; append ping-only fires after them.
+
+    A ping-only fire carries the Socorro counts of both periods, read directly when the
+    signature facets omit them, and ``source="pings"``."""
+    periods = {k: v for k, v in step.items() if k != "fires"}
+    by_signature = {f["signature"]: f for f in fires}
+    (prev, prev_span), (cur, cur_span) = sorted(spans.items())
+    out = list(fires)
+    for ping in step["fires"]:
+        signature = ping["signature"]
+        facts = dict(ping, **periods)
+        if signature in by_signature:
+            by_signature[signature]["pings"] = facts
+            continue
+        counts = []
+        for data, major, span in ((now, cur, cur_span), (before, prev, prev_span)):
+            found = (data.get("signatures") or {}).get(signature)
+            if found is None:
+                found = [0, period_installs(product, channel, major, *span, [signature]) or 0]
+            counts.append(found)
+        (reports, b), (from_reports, a) = counts
+        z = r = None
+        if a and b:
+            z, r = _excess(a, before["installs"], b, now["installs"])
+        out.append({"signature": signature, "installs": b, "reports": reports,
+                    "from_installs": a, "from_reports": from_reports,
+                    "ratio": round(r, 2) if r is not None else None,
+                    "z": round(z, 2) if z is not None else None,
+                    "source": "pings", "pings": facts})
+    return out
+
+
 def spike_facts(result, fire, cfg):
     """The escalation's ``spike`` payload for one firing of ``scan``."""
     return {"kind": "version_step", "product": result["product"], "channel": result["channel"],
+            "source": fire.get("source", "reports"), "pings": fire.get("pings"),
             "major": result["major"], "from_major": result["from_major"],
             "release_day": result["release_day"].isoformat(),
             "from_release_day": result["from_release_day"].isoformat(), "age": result["age"],

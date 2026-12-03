@@ -468,7 +468,15 @@
             "first_day": 3,
             "last_day": 14,
             "facets_size": 4000,
-            "record_only_prefixes": ["OOM |"]
+            "record_only_prefixes": ["OOM |"],
+            "pings":
+            {
+                "enabled": true,
+                "z_min": 5.0,
+                "ratio": 2.0,
+                "min_clients": 100,
+                "min_units": 3
+            }
         },
         "crash_pings":
         {

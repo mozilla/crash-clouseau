@@ -606,3 +606,134 @@ class TestFallbackSeed(unittest.TestCase):
         seed, rev = self._seed({"node": "aaaaaaaaaaaa"})
         self.assertEqual(seed["pin_rev"], "aaaaaaaaaaaa")
         rev.assert_not_called()
+
+
+PING = {"signature": "mtx_do_lock", "clients": 2004, "from_clients": 27, "est": 86468,
+        "from_est": 997, "per_million": 448.87, "from_per_million": 2.33, "ratio": 192.28,
+        "z": 44.09}
+PING_STEP = {"days": 7, "first_day": "2026-09-29", "last_day": "2026-10-05", "from_days": 14,
+             "from_first_day": "2026-09-15", "from_last_day": "2026-09-28"}
+
+
+class TestPingArm(unittest.TestCase):
+    DAYS = TestScan.DAYS
+    BEFORE = {"installs": 165000, "signatures": {SIG: [522, 507], "mtx_do_lock": [3, 2]}}
+    NOW = {"installs": 50000, "signatures": {SIG: [812, 241]}}
+
+    def setUp(self):
+        self.enterContext(mock.patch.object(versionstep, "release_days", return_value=self.DAYS))
+        self.enterContext(mock.patch.object(versionstep, "installs",
+                                            side_effect=[self.BEFORE, self.NOW]))
+        self.during = self.enterContext(mock.patch.object(
+            versionstep, "period_installs", return_value=None))
+        self.enterContext(mock.patch.object(versionstep, "daily_installs", return_value=None))
+        self.enterContext(mock.patch.object(versionstep, "_versions", return_value=None))
+        self.step = self.enterContext(mock.patch.object(
+            versionstep.crashpings, "version_step",
+            return_value=dict(PING_STEP, fires=[dict(PING, signature=SIG), PING])))
+
+    def test_pings_annotate_and_extend_the_report_fires(self):
+        result = versionstep.scan("Firefox", "release", date(2026, 10, 6), CFG)
+        self.step.assert_called_once_with("release", 157, 156, date(2026, 9, 29),
+                                          date(2026, 9, 15), date(2026, 10, 6), CFG["pings"])
+        both, only = result["fires"]
+        self.assertEqual((both["signature"], both["ratio"], both["pings"]["ratio"]),
+                         (SIG, 1.57, 192.28))
+        self.assertNotIn("source", both)
+        self.assertEqual((only["signature"], only["source"], only["from_installs"],
+                          only["installs"], only["ratio"], only["version"]),
+                         ("mtx_do_lock", "pings", 2, 0, None, None))
+        self.assertEqual(only["pings"]["from_first_day"], "2026-09-15")
+        self.during.assert_any_call("Firefox", "release", 157, date(2026, 9, 29),
+                                    date(2026, 10, 6), ["mtx_do_lock"])
+        self.assertEqual(result["pings"]["days"], 7)
+
+    def test_off_or_unread_keeps_the_report_fires(self):
+        for cfg, step in ((dict(CFG, pings=dict(CFG["pings"], enabled=False)), PING_STEP),
+                          (CFG, None)):
+            with self.subTest(cfg=cfg["pings"]["enabled"]):
+                self.step.reset_mock(return_value=True)
+                self.step.return_value = step
+                versionstep.installs.side_effect = [self.BEFORE, self.NOW]
+                result = versionstep.scan("Firefox", "release", date(2026, 10, 6), cfg)
+                self.assertEqual([f["signature"] for f in result["fires"]], [SIG])
+                self.assertNotIn("pings", result["fires"][0])
+
+    def test_only_firefox_reads_pings(self):
+        versionstep.scan("Fenix", "release", date(2026, 10, 6), CFG)
+        self.step.assert_not_called()
+
+
+class TestPingText(unittest.TestCase):
+    def test_a_ping_only_step_leads_with_the_pings(self):
+        fire = {"signature": "mtx_do_lock", "installs": 0, "reports": 0, "from_installs": 2,
+                "from_reports": 3, "ratio": None, "z": None, "source": "pings",
+                "pings": dict(PING, **PING_STEP)}
+        spike = versionstep.spike_facts(_result(), fire, CFG)
+        self.assertEqual(spike["source"], "pings")
+        self.assertEqual(spikes.describe(spike, "release"), (
+            "Crash pings, which Firefox sends whether or not a crash report is submitted, show "
+            "448.87 crashing clients per million daily users on Firefox 157 (7 days from "
+            "2026-09-29) against 2.33 on 156 (14 days from 2026-09-15): 192.28x (z = 44.09; "
+            "2,004 sampled clients). Crash reports: Firefox 157, in its first 7 days on release "
+            "(2026-09-29 to 2026-10-05): this signature crashed 0 of the 50,000 installations "
+            "with a crash report (0 reports). Firefox 156, from its release on 2026-09-15 to "
+            "157's: 2 of 165,000 (3 reports). The daily counts do not show whether the rise "
+            "began with the release."))
+        from crashclouseau import html
+        self.assertEqual(html._spike_numbers(spike),
+                         "pings 448.87/M DAU on 157 vs 2.33 on 156 · 192.28x · z 44.09")
+        text = spike_agent._user_prompt({"signature": "mtx_do_lock", "channel": "release",
+                                         "spike": spike,
+                                         "spike_sentence": spikes.describe(spike, "release")})
+        self.assertIn("Crash pings, not crash reports, cleared the bars here (2.0x and z=5.0",
+                      text)
+
+    def test_a_report_step_appends_the_pings(self):
+        fire = dict(_result()["fires"][0], pings=dict(PING, signature=SIG, **PING_STEP))
+        sentence = spikes.describe(versionstep.spike_facts(_result(), fire, CFG), "release")
+        self.assertIn("(binomial excess z = 6.1, bar 3.62). Crash pings, which Firefox sends",
+                      sentence)
+        self.assertTrue(sentence.endswith("2,004 sampled clients). The daily counts do not show "
+                                          "whether the rise began with the release."))
+
+
+class TestPingSweep(unittest.TestCase):
+    setUp = TestTheSweep.setUp
+
+    def _ping_result(self, installs):
+        result = _result()
+        result["fires"] = [{"signature": "mtx_do_lock", "installs": installs, "reports": installs,
+                            "from_installs": 2, "from_reports": 3, "ratio": None, "z": None,
+                            "source": "pings", "pings": dict(PING, **PING_STEP)}]
+        return result
+
+    def test_a_ping_step_without_a_report_is_recorded(self):
+        with mock.patch.object(versionstep, "scan", return_value=self._ping_result(0)), \
+                mock.patch.object(versionstep, "sample_uuid", return_value=None):
+            self.assertEqual(se._sweep_version_steps("Firefox", "release", self.cfg, 2), 0)
+        row, = self.created
+        self.assertEqual(row.statuses, ["done"])
+        self.assertIn("no crash report of 157", row.payload["skipped"])
+        self.assertEqual(row.payload["spike"]["source"], "pings")
+
+    def test_an_unread_sample_is_tried_again(self):
+        with mock.patch.object(versionstep, "scan", return_value=self._ping_result(5)), \
+                mock.patch.object(versionstep, "sample_uuid", return_value=None):
+            self.assertEqual(se._sweep_version_steps("Firefox", "release", self.cfg, 2), 0)
+        self.assertEqual(self.created, [])
+
+    def test_a_ping_step_with_a_report_is_escalated(self):
+        with mock.patch.object(versionstep, "scan", return_value=self._ping_result(5)):
+            self.assertEqual(se._sweep_version_steps("Firefox", "release", self.cfg, 2), 1)
+        self.assertEqual(self.escalate.call_args.args[6]["source"], "pings")
+
+    def test_ping_steps_leave_half_of_the_day_to_the_report_arms(self):
+        half = self.cfg["breaker_runs_per_day"] // 2
+        with mock.patch.object(versionstep, "scan", return_value=self._ping_result(5)), \
+                mock.patch.object(models.SpikeEscalation, "count_since", return_value=half):
+            self.assertEqual(se._sweep_version_steps("Firefox", "release", self.cfg, 2), 0)
+        self.escalate.assert_not_called()
+        se._VERSION_SCANS.clear()
+        with mock.patch.object(models.SpikeEscalation, "count_since", return_value=half):
+            self.assertEqual(se._sweep_version_steps("Firefox", "release", self.cfg, 2), 1)

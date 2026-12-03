@@ -309,18 +309,24 @@ def describe(spike, channel=None, build_day=None, buildid=None):
     where = "{} build".format(channel) if channel else "build"
     if spike.get("kind") == "version_step":
         product = spike.get("product") or "Firefox"
-        return (
-            "{} {}, in its first {} days on {} ({} to {}): this signature crashed {:,} of the "
-            "{:,} installations with a crash report ({:,} reports). {} {}, from its release on "
-            "{} to {}'s: {:,} of {:,} ({:,} reports). That is {}x the share of installations "
-            "(binomial excess z = {}, bar {}).".format(
+        reports = (
+            "{} {}, in its first {} days on {} ({} to {}): this signature crashed {} of the "
+            "{:,} installations with a crash report ({}). {} {}, from its release on "
+            "{} to {}'s: {} of {:,} ({}).".format(
                 product, spike.get("major"), spike.get("age"), channel or "release",
-                spike.get("window_start"), spike.get("window_end"), spike.get("installs") or 0,
-                spike.get("all_installs") or 0, spike.get("reports") or 0, product,
+                spike.get("window_start"), spike.get("window_end"), _count(spike, "installs"),
+                spike.get("all_installs") or 0, _count(spike, "reports", "reports"), product,
                 spike.get("from_major"), spike.get("from_release_day"), spike.get("major"),
-                spike.get("from_installs") or 0, spike.get("from_all_installs") or 0,
-                spike.get("from_reports") or 0, spike.get("ratio"), spike.get("z"),
-                spike.get("z_min"))) + " " + _onset_sentence(spike)
+                _count(spike, "from_installs"), spike.get("from_all_installs") or 0,
+                _count(spike, "from_reports", "reports")))
+        pings = _ping_step_sentence(spike, product)
+        ping_only = spike.get("source") == "pings"
+        if spike.get("ratio") is not None:
+            bar = "" if ping_only else ", bar {}".format(spike.get("z_min"))
+            reports += " That is {}x the share of installations (binomial excess z = {}{}).".format(
+                spike["ratio"], spike.get("z"), bar)
+        evidence = (pings, "Crash reports: " + reports) if ping_only else (reports, pings)
+        return " ".join(s for s in (*evidence, _onset_sentence(spike)) if s)
     if spike.get("kind") == "rate":
         return (
             "{} distinct installations hit this signature in the last {} days ({} reports), "
@@ -354,6 +360,29 @@ def describe(spike, channel=None, build_day=None, buildid=None):
         when += " (buildid {})".format(buildid)
     return "{} reports from {} distinct installations on the {}{}; {}.".format(
         spike.get("count"), spike.get("installs"), where, when, against)
+
+
+def _count(spike, key, unit=None):
+    """An explicit ``None`` denotes an unavailable count."""
+    value = spike.get(key, 0)
+    if unit:
+        return "an unknown number of {}".format(unit) if value is None else "{:,} {}".format(
+            value, unit)
+    return "an unknown number" if value is None else "{:,}".format(value)
+
+
+def _ping_step_sentence(spike, product):
+    pings = spike.get("pings") or {}
+    if not pings.get("ratio"):
+        return None
+    return (
+        "Crash pings, which Firefox sends whether or not a crash report is submitted, show {} "
+        "crashing clients per million daily users on {} {} ({} days from {}) against {} on {} "
+        "({} days from {}): {}x (z = {}; {:,} sampled clients).".format(
+            pings.get("per_million"), product, spike.get("major"), pings.get("days"),
+            pings.get("first_day"), pings.get("from_per_million"), spike.get("from_major"),
+            pings.get("from_days"), pings.get("from_first_day"), pings.get("ratio"),
+            pings.get("z"), pings.get("clients") or 0))
 
 
 def _onset_sentence(spike):

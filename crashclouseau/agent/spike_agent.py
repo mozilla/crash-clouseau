@@ -481,6 +481,12 @@ def _user_prompt(brief: dict) -> str:
                              if same.get("rose") else ""))
             if spike.get("version"):
                 when += " Selected version: {}.".format(spike["version"])
+            if spike.get("source") == "pings":
+                bars = config.get_version_step()["pings"]
+                when += (" Crash pings, not crash reports, cleared the bars here ({}x and z={} "
+                         "on crashing clients per million daily users): few reports and stacks "
+                         "may exist, and a missing report is not evidence against the rise."
+                         .format(bars["ratio"], bars["z_min"]))
             lines.append(
                 "  (a RELEASE VERSION STEP compares major versions. The bars are {}x the previous major's "
                 "share of installations and z={}, with a floor of {} installations scaled to the "

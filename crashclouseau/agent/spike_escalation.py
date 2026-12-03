@@ -745,6 +745,15 @@ def _sweep_version_steps(product, channel, cfg, room):
             sample = versionstep.sample_uuid(product, channel, siblings, result["major"], day,
                                              fire.get("version"))
             if sample is None:
+                if fire.get("source") == "pings" and not fire.get("installs"):
+                    row = models.SpikeEscalation.create(
+                        signature, product, channel, day, kind=spike["kind"], payload=dict(
+                            payload, skipped="recorded only: crash pings rose but no crash "
+                            "report of {} is on Socorro to analyse".format(result["major"])))
+                    row.set_status("done")
+                continue
+            # Give report-based escalations priority as the budget fills.
+            if fire.get("source") == "pings" and budget <= cfg["breaker_runs_per_day"] // 2:
                 continue
             uuid, picked = sample
             runs = classic_runs(siblings, picked, channel)

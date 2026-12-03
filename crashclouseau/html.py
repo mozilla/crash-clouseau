@@ -531,6 +531,12 @@ def _spike_numbers(spike):
     z = spike.get("z")
     z_str = " · z {:.1f}".format(z) if isinstance(z, (int, float)) else ""
     ratio = spike.get("ratio")
+    if spike.get("kind") == "version_step" and spike.get("source") == "pings":
+        pings = spike.get("pings") or {}
+        return "pings {}/M DAU on {} vs {} on {} · {}x · z {}".format(
+            pings.get("per_million", "?"), spike.get("major", "?"),
+            pings.get("from_per_million", "?"), spike.get("from_major", "?"),
+            pings.get("ratio", "?"), pings.get("z", "?"))
     if spike.get("kind") == "version_step":
         return "{} inst on {} vs {} on {} · {}x{}".format(
             spike.get("installs", "?"), spike.get("major", "?"), spike.get("from_installs", "?"),
