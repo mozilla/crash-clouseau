@@ -9,6 +9,7 @@ os.environ.setdefault("DATABASE_URL", "sqlite://")
 
 import base64  # noqa: E402
 import re  # noqa: E402
+import sqlite3  # noqa: E402
 import unittest  # noqa: E402
 from datetime import date  # noqa: E402
 from unittest import mock  # noqa: E402
@@ -176,26 +177,46 @@ def _major(dau_days, signatures):
 
 class MajorRatesTest(unittest.TestCase):
     def setUp(self):
-        crashpings._CACHE.clear()
+        self.enterContext(mock.patch.object(crashpings, "_CACHE", {}))
+        self.db = sqlite3.connect(":memory:")
+        self.addCleanup(self.db.close)
+        self.db.row_factory = sqlite3.Row
+        self.db.executescript("""
+            CREATE TABLE cfg (date TEXT);
+            INSERT INTO cfg VALUES ('2026-12-01'), ('2026-12-02');
+            CREATE TABLE pings (doc TEXT, signature TEXT, date TEXT, cid TEXT, w REAL);
+            INSERT INTO pings VALUES
+                ('one', 'a', '2026-12-01', 'client', 2),
+                ('two', 'a', '2026-12-01', 'client', 3),
+                ('three', 'a', '2026-12-01', NULL, 4),
+                ('four', 'a', '2026-12-01', NULL, 5),
+                ('five', 'a', '2026-12-02', 'other', 100),
+                ('six', 'rare', '2026-12-01', 'client', 1);
+            CREATE TABLE active_users (submission_date TEXT, channel TEXT,
+                                       app_version_major INTEGER, dau INTEGER);
+        """)
+        self.enterContext(mock.patch.object(crashpings, "_sample_ctes",
+                                            return_value="s AS (SELECT * FROM pings)"))
+        self.enterContext(mock.patch.object(crashpings, "query", side_effect=self._query))
 
-    def test_weights_pings_and_clusters_the_variance_by_client(self):
-        rows = [{"signature": "a", "units": 40, "clients": 2, "est": 400.0, "var": 80000.0,
-                 "dau_days": 1e6, "n_days": 2, "first_day": "2026-12-01",
-                 "last_day": "2026-12-02"}]
-        with mock.patch.object(crashpings, "query", return_value=rows) as q:
-            out = crashpings.major_rates("release", 161, date(2026, 12, 1), date(2026, 12, 2))
-        self.assertEqual(out["signatures"]["a"], {"units": 40, "clients": 2, "est": 400.0,
-                                                  "var": 80000.0})
-        sql = q.call_args.args[0]
-        self.assertIn("GROUP BY signature, cid, CASE WHEN cid IS NULL THEN doc END", sql)
-        self.assertIn("SUM(n) AS units", sql)
-        self.assertIn("HAVING SUM(n) >= 3", sql)
+    def _query(self, sql, **kwargs):
+        table = "`moz-fx-data-shared-prod.firefox_desktop.active_users_aggregates`"
+        return [dict(row) for row in self.db.execute(sql.replace(table, "active_users"))]
+
+    def _rates(self):
+        return crashpings.major_rates("release", 161, date(2026, 12, 1), date(2026, 12, 3))
+
+    def test_uses_the_same_days_for_pings_and_dau(self):
+        self.db.executemany("INSERT INTO active_users VALUES (?, 'release', 161, ?)",
+                            [("2026-12-01", 100), ("2026-12-01", 200), ("2026-12-03", 400)])
+        # December 1 contributes (2 + 3)**2 + 4**2 + 5**2 after grouping by client.
+        self.assertEqual(self._rates(), {
+            "days": 1, "first_day": "2026-12-01", "last_day": "2026-12-01", "dau_days": 300,
+            "signatures": {"a": {"units": 4, "clients": 1, "est": 14, "var": 66}},
+        })
 
     def test_no_exposure_is_none(self):
-        with mock.patch.object(crashpings, "query", return_value=[{"signature": "a",
-                                                                   "dau_days": None}]):
-            self.assertIsNone(crashpings.major_rates("release", 161, date(2026, 12, 1),
-                                                     date(2026, 12, 2)))
+        self.assertIsNone(self._rates())
 
 
 class ScoreTest(unittest.TestCase):

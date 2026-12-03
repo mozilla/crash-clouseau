@@ -1558,6 +1558,16 @@ class TestEscalationRows(unittest.TestCase):
         self.assertFalse(row.awaiting_report)
         add.assert_called_once_with(row)
 
+    def test_the_cooldown_excludes_waiting_rows_in_sql(self):
+        query = mock.Mock()
+        with mock.patch.object(models.db.session, "query", return_value=query):
+            models.SpikeEscalation.latest_for_signature(["s"], "Firefox", "release",
+                                                        datetime(2026, 9, 1))
+        predicate = query.filter.call_args.args[-1].compile(dialect=models.pg.dialect())
+        self.assertIn("NOT", str(predicate))
+        self.assertIn("@>", str(predicate))
+        self.assertIn({"awaiting_report": True}, predicate.params.values())
+        query.filter.return_value.order_by.return_value.first.assert_called_once_with()
 
 
 class TestTheSweep(unittest.TestCase):
@@ -1642,6 +1652,15 @@ class TestTheSweep(unittest.TestCase):
         self.assertEqual(row.payload["spike"]["count"], 32)
         self.assertIn("32 reports from 21", row.payload["spike_sentence"])
         self.assertEqual(row.payload["classic_runs"], 1)
+
+    def test_a_spike_replaces_a_waiting_ping_step_on_its_pair(self):
+        waiting = _FakeEscalation(id=9, payload={"awaiting_report": True})
+        with mock.patch.object(models.SpikeEscalation, "for_pair", return_value=waiting):
+            self.assertEqual(self._sweep([_row(32, [1, 0, 2], 21)]), 1)
+        self.assertEqual(self.enqueued, [1])
+        done = _FakeEscalation(id=9, payload={})
+        with mock.patch.object(models.SpikeEscalation, "for_pair", return_value=done):
+            self.assertEqual(self._sweep([_row(32, [1, 0, 2], 21)]), 0)
 
     def test_a_signature_loud_on_its_earlier_builds_is_not_a_spike(self):
         """Bug 2070317's shape: the selector's baseline is one quiet build-day, the signature's

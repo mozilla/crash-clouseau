@@ -5049,7 +5049,7 @@ class SpikeEscalation(db.Model):
     def latest_for_signature(signatures, product, channel, since):
         """The newest escalation of any of ``signatures`` on this channel created after
         ``since`` -- the once-per-episode guard. A spike that stays loud is re-selected on every
-        later build-day; it is one spike and gets one bug."""
+        later build-day; it is one spike and gets one bug. Waiting placeholders are excluded."""
         if not signatures:
             return None
         return (
@@ -5059,6 +5059,7 @@ class SpikeEscalation(db.Model):
                 SpikeEscalation.channel == channel,
                 SpikeEscalation.signature.in_(sorted({s[:512] for s in signatures})),
                 SpikeEscalation.created >= since,
+                not_(SpikeEscalation.payload.contains({"awaiting_report": True})),
             )
             .order_by(SpikeEscalation.created.desc())
             .first()

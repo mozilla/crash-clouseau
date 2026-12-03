@@ -283,7 +283,8 @@ def _sweep_channel(product, channel, cfg, room):
             continue
         siblings = sorted(set(utils.lambda_siblings(signature)) | set(
             s for s in merged.get("signatures") or [] if s))
-        if models.SpikeEscalation.for_pair(signature, product, channel, day) is not None:
+        waiting = models.SpikeEscalation.for_pair(signature, product, channel, day)
+        if waiting is not None and not waiting.awaiting_report:
             continue
         since = now - timedelta(days=cfg["once_per_days"])
         prior = models.SpikeEscalation.latest_for_signature(siblings, product, channel, since)
@@ -728,8 +729,7 @@ def _sweep_version_steps(product, channel, cfg, room):
                 continue
             siblings = sorted(set(utils.lambda_siblings(signature)) | {signature})
             since = now - timedelta(days=cfg["once_per_days"])
-            latest = models.SpikeEscalation.latest_for_signature(siblings, product, channel, since)
-            if latest is not None and (waiting is None or latest.id != waiting.id):
+            if models.SpikeEscalation.latest_for_signature(siblings, product, channel, since):
                 continue
             spike = versionstep.spike_facts(result, fire, vcfg)
             payload = {"spike": spike, "siblings": siblings,

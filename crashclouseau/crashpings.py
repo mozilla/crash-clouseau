@@ -162,7 +162,7 @@ FROM s WHERE signature = {sig} AND build >= '{buildid}'""".format(
 
 
 def major_rates(channel, major, start, end, min_units=3):
-    """Estimate per-signature pings and DAU-days on dates with ping samples.
+    """Estimate per-signature pings and DAU-days on dates present in both sources.
 
     Use squared client totals as a variance proxy so repeat crashes from one client
     widen the estimated spread. Rows without a client ID are grouped by document ID."""
@@ -171,15 +171,16 @@ def major_rates(channel, major, start, end, min_units=3):
 
     def compute():
         sql = """WITH {ctes},
-days AS (SELECT DISTINCT date FROM cfg),
-dau AS (
-  SELECT SUM(dau) AS dau_days
+days AS (
+  SELECT submission_date AS date, SUM(dau) AS n_dau
   FROM `moz-fx-data-shared-prod.firefox_desktop.active_users_aggregates`
   WHERE LOWER(channel) = '{channel}' AND app_version_major = {major}
     AND submission_date BETWEEN '{start}' AND '{end}'
-    AND submission_date IN (SELECT date FROM days)),
+    AND submission_date IN (SELECT date FROM cfg)
+  GROUP BY 1 HAVING SUM(dau) > 0),
 exposure AS (
-  SELECT COUNT(*) AS n_days, MIN(date) AS first_day, MAX(date) AS last_day
+  SELECT SUM(n_dau) AS dau_days, COUNT(*) AS n_days,
+    MIN(date) AS first_day, MAX(date) AS last_day
   FROM days),
 by_client AS (
   SELECT signature, cid, COUNT(*) AS n, SUM(w) AS w
@@ -189,7 +190,7 @@ by_signature AS (
   SELECT signature, SUM(n) AS units, COUNT(DISTINCT cid) AS clients,
     SUM(w) AS est, SUM(w * w) AS var
   FROM by_client GROUP BY signature HAVING SUM(n) >= {min_units})
-SELECT * FROM by_signature CROSS JOIN exposure CROSS JOIN dau""".format(
+SELECT * FROM by_signature CROSS JOIN exposure""".format(
             ctes=_sample_ctes(channel, major, start, end), channel=channel, major=int(major),
             start=start.isoformat(), end=end.isoformat(), min_units=int(min_units))
         rows = query(sql, max_age=86400 if end < date.today() - timedelta(days=2) else None)
