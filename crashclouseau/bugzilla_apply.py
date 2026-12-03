@@ -3074,7 +3074,8 @@ def _wake_stale_bug(uuid, uuid_info, stack, dossier, existing, cfg, token, famil
         preview = report_bug.build_bug_preview(
             uuid_info, stack, dossier,
             stale={"since": since, "person": person, "bug": venue["id"],
-                   "role": "triage owner" if role == "triage owner" else ""})
+                   "role": "triage owner" if role == "triage owner" else ""},
+            pings=True)
     except Exception as exc:
         logger.error("autofile: stale-bug comment failed for %s", uuid, exc_info=True)
         return no("comment build failed: {}".format(exc))
@@ -4045,6 +4046,7 @@ def _autofile_bug(uuid, uuid_info, stack, dossier, verdict, confidence, floor_wa
             incomplete_fix=incomplete_fix,
             restrict=restricted is not None,
             different_defect=different if bug_id is None else None,
+            pings=True,
         )
     except Exception as exc:
         logger.error("autofile: preview build failed for %s", uuid, exc_info=True)

@@ -327,7 +327,7 @@ def _older_origin_age(**over):
 
 
 def _build_preview(dossier, ui=_UI, recent=None, active=True, owner=None, fixes=50,
-                   details=None, users=None, onsets=None):
+                   details=None, users=None, onsets=None, **preview_options):
     """Render with stubbed crash counts and recipient lookups; ``users`` overrides
     ``_bugzilla_user`` per address."""
     details = details or {"reason": "EXCEPTION_BREAKPOINT", "address": "0x7ff6fb034c43"}
@@ -348,7 +348,7 @@ def _build_preview(dossier, ui=_UI, recent=None, active=True, owner=None, fixes=
         return report_bug.build_bug_preview(ui, {"frames": [
             {"stackpos": 0, "function": "logging::LogMessage::~LogMessage()",
              "filename": "security/sandbox/chromium-shim/base/logging.cpp", "line": 101,
-             "module": "firefox.exe"}]}, dossier)
+             "module": "firefox.exe"}]}, dossier, **preview_options)
 
 
 # Every phrase the regressor filing uses to say what the crash is NOT, or to hedge a claim this

@@ -13,8 +13,11 @@ from libmozdata.bugzilla import Bugzilla
 from libmozdata.hgmozilla import Mercurial
 from . import net
 from urllib.parse import parse_qs, quote, urlencode, urlparse
-from . import buginfo, compiled_out, config, mailmap, models, r8, sensitive, utils
+from . import buginfo, compiled_out, config, crashpings, mailmap, models, r8, sensitive, utils
 from .logger import logger
+
+# Start no earlier than this many days before the current UTC date.
+_PING_DAYS = 30
 
 
 def findall(p, s):
@@ -337,7 +340,52 @@ def build_stats_sentence(first, stats, uuid_info):
         sentence += (" {} more report{} in the same period sit under sibling spelling{} of this "
                      "signature: {}.".format(more, "" if more == 1 else "s",
                                              "" if len(per) == 1 else "s", names))
-    return sentence
+    pings = ping_sentence(stats.get("pings"))
+    return sentence + " " + pings if pings else sentence
+
+
+def ping_sentence(pings):
+    if not pings or not pings.get("major"):
+        return None
+    first, last = str(pings.get("first_day") or "")[:10], str(pings.get("last_day") or "")[:10]
+    when = "on {}".format(first) if first == last else "between {} and {}".format(first, last)
+    where = "{} {} builds from buildid {}".format(pings.get("channel"), pings["major"],
+                                                  pings.get("buildid"))
+    lead = "Crash pings, which Firefox sends whether or not the crash report is submitted,"
+    clients = pings.get("clients") or 0
+    client_count = "{:,} client{}".format(clients, "" if clients == 1 else "s")
+    if (pings.get("max_weight") or 0) > 1.0:
+        return ("{} put this signature at about {:,} crashes on {} {} (estimated from a sample "
+                "of {:,} pings from {}).".format(
+                    lead, crashpings.round_estimate(pings.get("est")), where, when,
+                    pings.get("sampled") or 0, client_count))
+    est = int(round(pings.get("est") or 0))
+    return "{} count {:,} crash{} of this signature from {} on {} {}.".format(
+        lead, est, "" if est == 1 else "es", client_count, where, when)
+
+
+def _crash_version(uuid, info):
+    try:
+        return info.get("version") or (models.UUID.get_info(uuid) or {}).get("version")
+    except Exception:
+        return None
+
+
+def fetch_ping_counts(info, version):
+    """Read counts for the signature's major and builds at or after the crash's build."""
+    if (info.get("product") or "Firefox") != "Firefox" or not version:
+        return None
+    buildid = str(utils.get_buildid(info.get("buildid")) or "")
+    try:
+        major = utils.get_major(version)
+        built = datetime.strptime(buildid[:8], "%Y%m%d").date()
+    except (TypeError, ValueError):
+        return None
+    end = datetime.now(timezone.utc).date()
+    start = max(built, end - timedelta(days=_PING_DAYS))
+    counts = crashpings.signature_counts(info.get("signature") or "", info.get("channel"), major,
+                                         buildid, start, end)
+    return dict(counts, channel=info.get("channel"), major=major, buildid=buildid) if counts else None
 
 
 _GITHUB_COMMIT_URL = "https://github.com/mozilla-firefox/firefox/commit/{}"
@@ -3253,11 +3301,13 @@ def _bug_version(channel):
 
 def build_bug_preview(uuid_info, stack, dossier, related_bugs=None, other_app_bugs=None,
                       landing_unresolved=False, meta_bugs=None, never_comment=False,
-                      incomplete_fix=None, restrict=False, stale=None, different_defect=None):
+                      incomplete_fix=None, restrict=False, stale=None, different_defect=None,
+                      pings=False):
     """Build the crashstack preview and automatic filer's bug fields.
 
     Return ``None`` without a candidate node or ``incomplete_fix``. The preview includes
     the title, full comment, routing, version, keywords, signatures, relations and needinfo.
+    ``pings`` includes crash-ping counts in the stats sentence.
 
     ``related_bugs`` and ``other_app_bugs`` explain unused venues. ``different_defect``
     adds the judge's ``{bug, reason}`` rejections. ``meta_bugs`` enables a bucket title,
@@ -3307,17 +3357,16 @@ def build_bug_preview(uuid_info, stack, dossier, related_bugs=None, other_app_bu
         person = _person_for_account(incomplete_fix.get("assigned_to"))
     # Version lives on the build row, not on the page's uuid_info; best-effort, and the
     # stats sentence simply omits it when unavailable.
-    version = uuid_info.get("version")
-    if not version:
-        try:
-            version = models.UUID.get_info(uuid).get("version")
-        except Exception:
-            version = None
+    version = _crash_version(uuid, uuid_info)
     # The same crash's other LIVE spellings (`sigfamily`, recorded by the orchestrator) ride
     # along so the volume sentence can count what the signature search alone undercounts.
     first, stats = fetch_signature_stats(
         uuid, uuid_info,
         siblings=corro.get("signature_siblings_live") or ())
+    if pings and stats:
+        counts = fetch_ping_counts(uuid_info, version)
+        if counts:
+            stats = dict(stats, pings=counts)
     # The channel's filing marks (`config.get_agent_autofile`): release titles its bugs
     # "[new in release] Crash in [@ ...]" and nominates the crash's version for tracking; every
     # other channel has neither. Read here so the page preview shows the bug the filer will post
