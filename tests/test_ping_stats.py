@@ -9,10 +9,11 @@ os.environ.setdefault("DATABASE_URL", "sqlite://")
 os.environ.setdefault("REDIS_URL", "redis://localhost:6379/0")
 
 import unittest  # noqa: E402
+from contextlib import nullcontext  # noqa: E402
 from datetime import date, datetime, timezone  # noqa: E402
 from unittest import mock  # noqa: E402
 
-from crashclouseau import report_bug  # noqa: E402
+from crashclouseau import bugzilla_apply, report_bug  # noqa: E402
 from tests import test_actionable_verdict as tav  # noqa: E402
 
 INFO = {"signature": "mtx_do_lock", "channel": "release", "product": "Firefox",
@@ -54,6 +55,10 @@ class PingSentenceTest(unittest.TestCase):
 
 
 class FetchPingCountsTest(unittest.TestCase):
+    def setUp(self):
+        self.settings = self.enterContext(mock.patch.object(
+            report_bug.config, "get_crash_pings", return_value={"enabled": True}))
+
     def test_window_starts_at_the_build_and_spans_at_most_30_days(self):
         now = datetime(2026, 12, 3, 12, tzinfo=timezone.utc)
         counts = {k: WEIGHTED[k] for k in ("sampled", "est", "clients", "first_day", "last_day",
@@ -77,6 +82,24 @@ class FetchPingCountsTest(unittest.TestCase):
             self.assertIsNone(report_bug.fetch_ping_counts(INFO, None))
         sc.assert_not_called()
 
+    def test_prefetch_resolves_a_missing_version(self):
+        info = dict(INFO, version=None)
+        with mock.patch.object(report_bug.models.UUID, "get_info",
+                               return_value={"version": INFO["version"]}), \
+                mock.patch.object(report_bug, "fetch_ping_counts") as fetch:
+            report_bug.prefetch_ping_counts("u-1", info)
+        fetch.assert_called_once_with(info, INFO["version"], timeout_s=None)
+
+    def test_prefetch_ignores_fetch_failures(self):
+        with mock.patch.object(report_bug, "fetch_ping_counts", side_effect=RuntimeError), \
+                self.assertLogs(level="WARNING"):
+            report_bug.prefetch_ping_counts("u-1", INFO)
+
+    def test_prefetch_skips_db_lookup_when_pings_are_disabled(self):
+        self.settings.return_value["enabled"] = False
+        with mock.patch.object(report_bug.models.UUID, "get_info") as lookup:
+            report_bug.prefetch_ping_counts("u-1", dict(INFO, version=None))
+        lookup.assert_not_called()
 
 
 class PreviewTest(unittest.TestCase):
@@ -91,8 +114,33 @@ class PreviewTest(unittest.TestCase):
 
     def test_filing_preview_only_reads_cached_pings(self):
         preview = tav._build_preview(tav._preview_dossier(), pings=True)
-        self.fetch.assert_called_once_with(tav._UI, tav._UI["version"])
+        self.fetch.assert_called_once_with(tav._UI, tav._UI["version"], cached_only=True)
         self.assertIn("put this signature at about 17,000 crashes", preview["comment"])
+
+
+class PrefetchTest(unittest.TestCase):
+    def setUp(self):
+        self.calls = mock.Mock()
+        self.prefetch = self.enterContext(mock.patch.object(report_bug, "prefetch_ping_counts"))
+        self.lock = self.enterContext(mock.patch.object(
+            bugzilla_apply, "filing_lock", return_value=nullcontext(True)))
+        file = self.enterContext(mock.patch.object(bugzilla_apply, "_autofile_bug", return_value={}))
+        self.calls.attach_mock(self.prefetch, "prefetch")
+        self.calls.attach_mock(self.lock, "lock")
+        self.calls.attach_mock(file, "file")
+
+    def _file(self, **kwargs):
+        return bugzilla_apply.autofile_bug("u-1", INFO, {}, {}, None, 0, **kwargs)
+
+    def test_prefetch_runs_before_the_lock(self):
+        self._file()
+        self.prefetch.assert_called_once_with("u-1", INFO, timeout_s=None)
+        self.assertEqual([call[0] for call in self.calls.mock_calls], ["prefetch", "lock", "file"])
+
+    def test_dry_runs_do_not_read_stmo(self):
+        with mock.patch.object(bugzilla_apply, "_autofile_dry_run", return_value={}):
+            self._file(dry_run=True)
+        self.prefetch.assert_not_called()
 
 
 if __name__ == "__main__":

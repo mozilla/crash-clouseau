@@ -371,7 +371,16 @@ def _crash_version(uuid, info):
         return None
 
 
-def fetch_ping_counts(info, version):
+def prefetch_ping_counts(uuid, info, timeout_s=None):
+    """Best-effort prefetch for the filing preview's cache-only read."""
+    try:
+        if (info.get("product") or "Firefox") == "Firefox" and config.get_crash_pings()["enabled"]:
+            fetch_ping_counts(info, _crash_version(uuid, info), timeout_s=timeout_s)
+    except Exception:
+        logger.warning("crash-ping prefetch failed for %s", uuid, exc_info=True)
+
+
+def fetch_ping_counts(info, version, cached_only=False, timeout_s=None):
     """Read counts for the signature's major and builds at or after the crash's build."""
     if (info.get("product") or "Firefox") != "Firefox" or not version:
         return None
@@ -384,7 +393,8 @@ def fetch_ping_counts(info, version):
     end = datetime.now(timezone.utc).date()
     start = max(built, end - timedelta(days=_PING_DAYS))
     counts = crashpings.signature_counts(info.get("signature") or "", info.get("channel"), major,
-                                         buildid, start, end)
+                                         buildid, start, end, cached_only=cached_only,
+                                         timeout_s=timeout_s)
     return dict(counts, channel=info.get("channel"), major=major, buildid=buildid) if counts else None
 
 
@@ -3307,7 +3317,7 @@ def build_bug_preview(uuid_info, stack, dossier, related_bugs=None, other_app_bu
 
     Return ``None`` without a candidate node or ``incomplete_fix``. The preview includes
     the title, full comment, routing, version, keywords, signatures, relations and needinfo.
-    ``pings`` includes crash-ping counts in the stats sentence.
+    ``pings`` includes cached crash-ping counts without querying STMO.
 
     ``related_bugs`` and ``other_app_bugs`` explain unused venues. ``different_defect``
     adds the judge's ``{bug, reason}`` rejections. ``meta_bugs`` enables a bucket title,
@@ -3364,7 +3374,7 @@ def build_bug_preview(uuid_info, stack, dossier, related_bugs=None, other_app_bu
         uuid, uuid_info,
         siblings=corro.get("signature_siblings_live") or ())
     if pings and stats:
-        counts = fetch_ping_counts(uuid_info, version)
+        counts = fetch_ping_counts(uuid_info, version, cached_only=True)
         if counts:
             stats = dict(stats, pings=counts)
     # The channel's filing marks (`config.get_agent_autofile`): release titles its bugs

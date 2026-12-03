@@ -88,12 +88,14 @@ def query(sql, max_age=None, timeout_s=None):
         return None
 
 
-def _cached(key, compute):
+def _cached(key, compute, cached_only=False):
     """Cache non-``None`` results, including empty results."""
     now = time.monotonic()
     cached = _CACHE.get(key)
     if cached is not None and now - cached[0] < _CACHE_TTL_S:
         return cached[1]
+    if cached_only:
+        return None
     value = compute()
     if value is not None:
         for old in [k for k, (at, _) in _CACHE.items() if now - at >= _CACHE_TTL_S]:
@@ -129,8 +131,12 @@ s AS (
         end=end.isoformat())
 
 
-def signature_counts(signature, channel, major, buildid, start, end):
-    """Estimate pings for one signature on major builds at or after ``buildid``."""
+def signature_counts(signature, channel, major, buildid, start, end, cached_only=False,
+                     timeout_s=None):
+    """Estimate pings for one signature on major builds at or after ``buildid``.
+
+    Return ``None`` for missing data or a cache miss with ``cached_only``. The client count
+    covers the sample."""
     if channel not in _CHANNELS or not re.fullmatch(r"\d{14}", str(buildid or "")):
         return None
 
@@ -140,7 +146,7 @@ SELECT COUNT(*) AS sampled, SUM(w) AS est, COUNT(DISTINCT cid) AS clients,
   MIN(date) AS first_day, MAX(date) AS last_day, MAX(w) AS max_weight
 FROM s WHERE signature = {sig} AND build >= '{buildid}'""".format(
             ctes=_sample_ctes(channel, major, start, end), sig=_literal(signature), buildid=buildid)
-        rows = query(sql)
+        rows = query(sql, timeout_s=timeout_s)
         if rows is None:
             return None
         row = rows[0] if rows else {}
@@ -149,7 +155,8 @@ FROM s WHERE signature = {sig} AND build >= '{buildid}'""".format(
                 "first_day": row.get("first_day"), "last_day": row.get("last_day"),
                 "max_weight": float(row.get("max_weight") or 0)}
 
-    out = _cached(("sig", signature, channel, int(major), buildid, start, end), compute)
+    out = _cached(("sig", signature, channel, int(major), buildid, start, end), compute,
+                  cached_only)
     return out if out and out["sampled"] else None
 
 

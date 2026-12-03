@@ -150,11 +150,23 @@ class SignatureCountsTest(unittest.TestCase):
 
     def test_cached(self):
         rows = [{"sampled": 1, "est": 1.0, "clients": 1, "max_weight": 1.0}]
+        args = ("s", "nightly", 163, "20261117000000", date(2026, 11, 20), date(2026, 12, 2))
         with mock.patch.object(crashpings, "query", return_value=rows) as q:
+            self.assertIsNone(crashpings.signature_counts(*args, cached_only=True))
             for _ in range(2):
-                crashpings.signature_counts("s", "nightly", 163, "20261117000000",
-                                            date(2026, 11, 20), date(2026, 12, 2))
+                crashpings.signature_counts(*args)
+            self.assertEqual(crashpings.signature_counts(*args, cached_only=True)["est"], 1.0)
         self.assertEqual(q.call_count, 1)
+
+    def test_expired_entries_are_dropped(self):
+        rows = [{"sampled": 1, "est": 1.0, "clients": 1, "max_weight": 1.0}]
+        args = ("s", "nightly", 163, "20261117000000", date(2026, 11, 20), date(2026, 12, 2))
+        with mock.patch.object(crashpings, "query", return_value=rows) as q, \
+                mock.patch.object(crashpings.time, "monotonic", side_effect=[0, 0, 4000, 4000]):
+            crashpings.signature_counts(*args)
+            crashpings.signature_counts(*args)
+        self.assertEqual(q.call_count, 2)
+        self.assertEqual(len(crashpings._CACHE), 1)
 
 
 def _major(dau_days, signatures):

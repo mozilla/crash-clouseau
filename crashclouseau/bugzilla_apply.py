@@ -3467,6 +3467,10 @@ def autofile_bug(uuid, uuid_info, stack, dossier, verdict, confidence, dry_run=F
         # Dry runs do not need the filing lock.
         return _autofile_bug(uuid, uuid_info, stack, dossier, verdict, confidence,
                              floor_waiver=floor_waiver)
+    from crashclouseau import report_bug
+
+    # Prefetch before the lock so other filings can proceed during the STMO read.
+    report_bug.prefetch_ping_counts(uuid, uuid_info, timeout_s=None)
     with filing_lock(lock_wait) as held:
         if not held:
             return {"filed": False, "skipped": FILING_LOCK_BUSY.format(filing_lock_wait(lock_wait))}
