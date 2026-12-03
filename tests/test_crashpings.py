@@ -1,0 +1,219 @@
+# This Source Code Form is subject to the terms of the Mozilla Public
+# License, v. 2.0. If a copy of the MPL was not distributed with this file,
+# You can obtain one at http://mozilla.org/MPL/2.0/.
+
+"""Crash-ping reads through STMO."""
+import os
+
+os.environ.setdefault("DATABASE_URL", "sqlite://")
+
+import base64  # noqa: E402
+import re  # noqa: E402
+import unittest  # noqa: E402
+from datetime import date  # noqa: E402
+from unittest import mock  # noqa: E402
+
+from crashclouseau import crashpings  # noqa: E402
+
+CFG = {"enabled": True, "key": "k", "url": "https://stmo.test/", "data_source_id": 63,
+       "timeout_s": 30, "max_age_s": 3600}
+
+
+class Response:
+    def __init__(self, body, status=200):
+        self.body, self.status_code = body, status
+
+    def json(self):
+        return self.body
+
+    def raise_for_status(self):
+        if self.status_code >= 400:
+            raise RuntimeError(self.status_code)
+
+
+def _result(rows):
+    return {"query_result": {"data": {"rows": rows, "metadata": {"data_scanned": 1}}}}
+
+
+class QueryTest(unittest.TestCase):
+    def setUp(self):
+        self.now = 0
+        self.cfg = self.enterContext(mock.patch.object(crashpings.config, "get_crash_pings",
+                                                       return_value=dict(CFG)))
+        self.post = self.enterContext(mock.patch.object(crashpings.net, "post",
+                                                        return_value=self._job(1)))
+        self.get = self.enterContext(mock.patch.object(crashpings.net, "get"))
+        self.enterContext(mock.patch.object(crashpings.time, "monotonic",
+                                            side_effect=lambda: self.now))
+        self.enterContext(mock.patch.object(crashpings.time, "sleep", side_effect=self._advance))
+
+    def _advance(self, seconds):
+        self.now += seconds
+
+    @staticmethod
+    def _job(status, **fields):
+        return Response({"job": dict(id="j", status=status, **fields)})
+
+    def test_disabled_without_a_key(self):
+        self.cfg.return_value["enabled"] = False
+        self.assertIsNone(crashpings.query("SELECT 1"))
+        self.post.assert_not_called()
+
+    def test_polls_the_job_then_reads_the_result(self):
+        rows = [{"one": 1}]
+        self.get.side_effect = [self._job(2), self._job(3, query_result_id=7),
+                                Response(_result(rows))]
+        self.assertEqual(crashpings.query("SELECT 1"), rows)
+        self.assertEqual(self.post.call_args.kwargs["headers"], {"Authorization": "Key k"})
+        self.assertEqual(self.post.call_args.kwargs["json"]["data_source_id"], 63)
+        self.assertEqual(self.post.call_args.args[0], "https://stmo.test/api/query_results")
+        self.assertEqual([call.args[0] for call in self.get.call_args_list], [
+            "https://stmo.test/api/jobs/j", "https://stmo.test/api/jobs/j",
+            "https://stmo.test/api/query_results/7"])
+
+    def test_cached_result_needs_no_job(self):
+        rows = [{"a": 2}]
+        self.post.return_value = Response(_result(rows))
+        self.assertEqual(crashpings.query("SELECT 2"), rows)
+        self.get.assert_not_called()
+
+    def test_failed_job_returns_none(self):
+        self.get.return_value = self._job(4, error="boom")
+        self.assertIsNone(crashpings.query("SELECT 1"))
+
+    def test_http_error_returns_none(self):
+        self.post.return_value = Response({}, 403)
+        self.assertIsNone(crashpings.query("SELECT 1"))
+
+    def test_the_result_fetch_gets_the_remaining_budget(self):
+        def get(url, **kwargs):
+            if "/api/jobs/" in url:
+                self._advance(26)
+                return self._job(3, query_result_id=7)
+            return Response(_result([{"one": 1}]))
+
+        self.get.side_effect = get
+        self.assertEqual(crashpings.query("SELECT 1"), [{"one": 1}])
+        self.assertEqual(self.post.call_args.kwargs["timeout"].total, 30)
+        self.assertEqual([call.kwargs["timeout"].total for call in self.get.call_args_list],
+                         [28, 2])
+
+    def test_the_caller_can_shorten_the_wait_and_prevent_a_late_fetch(self):
+        def get(url, **kwargs):
+            self._advance(3)
+            return self._job(3, query_result_id=7)
+
+        self.get.side_effect = get
+        self.assertIsNone(crashpings.query("SELECT 1", timeout_s=5))
+        self.assertEqual(self.post.call_args.kwargs["timeout"].total, 5)
+        self.get.assert_called_once()
+        self.assertIn("/api/jobs/", self.get.call_args.args[0])
+
+    def test_an_expired_budget_starts_no_query(self):
+        self.cfg.return_value["timeout_s"] = 0
+        self.assertIsNone(crashpings.query("SELECT 1"))
+        self.post.assert_not_called()
+
+
+class SignatureCountsTest(unittest.TestCase):
+    def setUp(self):
+        crashpings._CACHE.clear()
+
+    def test_signature_is_base64_in_the_sql(self):
+        sig = "it's a \\ sig"
+        with mock.patch.object(crashpings, "query", return_value=[
+                {"sampled": 3, "est": 150.0, "clients": 2, "first_day": "2026-11-26",
+                 "last_day": "2026-12-01", "max_weight": 50.0}]) as q:
+            out = crashpings.signature_counts(sig, "release", 161, "20261117000000",
+                                              date(2026, 11, 26), date(2026, 12, 2))
+        self.assertEqual(out["est"], 150.0)
+        self.assertEqual(out["clients"], 2)
+        sql = q.call_args.args[0]
+        self.assertNotIn(sig, sql)
+        encoded = re.search(r"FROM_BASE64\('([^']+)'\)", sql).group(1)
+        self.assertEqual(base64.b64decode(encoded).decode(), sig)
+        self.assertIn("version = 161", sql)
+        self.assertIn("build >= '20261117000000'", sql)
+
+    def test_no_sampled_ping_is_none(self):
+        with mock.patch.object(crashpings, "query", return_value=[{"sampled": 0}]):
+            self.assertIsNone(crashpings.signature_counts(
+                "s", "release", 161, "20261117000000", date(2026, 11, 26), date(2026, 12, 2)))
+
+    def test_rejects_unexpected_inputs(self):
+        with mock.patch.object(crashpings, "query") as q:
+            self.assertIsNone(crashpings.signature_counts(
+                "s", "release", 161, "2026' OR 1=1", date(2026, 11, 26), date(2026, 12, 2)))
+            self.assertIsNone(crashpings.signature_counts(
+                "s", "aurora", 161, "20261117000000", date(2026, 11, 26), date(2026, 12, 2)))
+        q.assert_not_called()
+
+    def test_cached(self):
+        rows = [{"sampled": 1, "est": 1.0, "clients": 1, "max_weight": 1.0}]
+        with mock.patch.object(crashpings, "query", return_value=rows) as q:
+            for _ in range(2):
+                crashpings.signature_counts("s", "nightly", 163, "20261117000000",
+                                            date(2026, 11, 20), date(2026, 12, 2))
+        self.assertEqual(q.call_count, 1)
+
+
+def _major(dau_days, signatures):
+    return {"dau_days": dau_days, "signatures": {
+        s: {"units": u, "clients": c, "est": e, "var": v} for s, (u, c, e, v) in signatures.items()}}
+
+
+class ScoreTest(unittest.TestCase):
+    def test_rise_per_dau_fires(self):
+        before = _major(1e8, {"a": (100, 100, 1000.0, 50000.0), "b": (500, 500, 10000.0, 5e5)})
+        now = _major(5e7, {"a": (300, 300, 3000.0, 150000.0), "b": (250, 250, 5000.0, 2.5e5)})
+        fires = crashpings.score(before, now, 5, 2, 100, 3)
+        self.assertEqual([f["signature"] for f in fires], ["a"])
+        self.assertEqual(fires[0]["ratio"], 6.0)
+        self.assertEqual(fires[0]["per_million"], 60.0)
+        self.assertEqual(fires[0]["from_per_million"], 10.0)
+
+    def test_needs_a_baseline_and_enough_clients(self):
+        before = _major(1e8, {"thin": (2, 2, 20.0, 200.0)})
+        now = _major(1e8, {"thin": (300, 300, 3000.0, 1e5), "new": (300, 300, 3000.0, 1e5),
+                           "few": (50, 50, 500.0, 1e4)})
+        before["signatures"]["few"] = {"units": 10, "clients": 10, "est": 10.0, "var": 100.0}
+        self.assertEqual(crashpings.score(before, now, 5, 2, 100, 3), [])
+
+    def test_no_exposure_no_fire(self):
+        self.assertEqual(crashpings.score(_major(0, {}), _major(1e8, {}), 5, 2, 100, 3), [])
+
+
+class VersionStepTest(unittest.TestCase):
+    def test_compares_the_new_major_with_the_previous_release_period(self):
+        cfg = {"z_min": 5, "ratio": 2, "min_clients": 100, "min_units": 3}
+        now = dict(_major(5e7, {"a": (300, 300, 3000.0, 150000.0)}), days=7,
+                   first_day="2026-11-26", last_day="2026-12-02")
+        before = dict(_major(1e8, {"a": (100, 100, 1000.0, 50000.0)}), days=12,
+                      first_day="2026-11-12", last_day="2026-11-23")
+        with mock.patch.object(crashpings, "major_rates", side_effect=[now, before]) as m:
+            out = crashpings.version_step("release", 161, 160, date(2026, 11, 24),
+                                          date(2026, 11, 10), date(2026, 12, 3), cfg)
+        self.assertEqual(m.call_args_list[0].args,
+                         ("release", 161, date(2026, 11, 24), date(2026, 12, 2), 3))
+        self.assertEqual(m.call_args_list[1].args,
+                         ("release", 160, date(2026, 11, 10), date(2026, 11, 23), 3))
+        self.assertEqual(out["days"], 7)
+        self.assertEqual(out["from_days"], 12)
+        self.assertEqual([f["signature"] for f in out["fires"]], ["a"])
+
+    def test_unreadable_side_is_none(self):
+        cfg = {"z_min": 5, "ratio": 2, "min_clients": 100, "min_units": 3}
+        with mock.patch.object(crashpings, "major_rates", side_effect=[None, {}]):
+            self.assertIsNone(crashpings.version_step("release", 161, 160, date(2026, 11, 24),
+                                                      date(2026, 11, 10), date(2026, 12, 3), cfg))
+
+
+class RoundTest(unittest.TestCase):
+    def test_two_significant_digits(self):
+        self.assertEqual(crashpings.round_estimate(16825.4), 17000)
+        self.assertEqual(crashpings.round_estimate(659.8), 660)
+        self.assertEqual(crashpings.round_estimate(37.0), 37)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -470,6 +470,14 @@
             "facets_size": 4000,
             "record_only_prefixes": ["OOM |"]
         },
+        "crash_pings":
+        {
+            "enabled": true,
+            "url": "https://sql.telemetry.mozilla.org",
+            "data_source_id": 63,
+            "timeout_s": 240,
+            "max_age_s": 3600
+        },
         "signature_family":
         {
             "enabled": true,

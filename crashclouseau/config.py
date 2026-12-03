@@ -1580,6 +1580,20 @@ def get_version_step():
     }
 
 
+def get_crash_pings():
+    """Return STMO settings. Queries require ``REDASH_API_KEY``."""
+    a = get_agent().get("crash_pings", {})
+    key = os.getenv("REDASH_API_KEY", "").strip()
+    return {
+        "enabled": bool(key) and _env_bool("CRASH_PINGS_ENABLED", a.get("enabled", True)),
+        "key": key,
+        "url": os.getenv("REDASH_URL") or a.get("url", "https://sql.telemetry.mozilla.org"),
+        "data_source_id": int(a.get("data_source_id", 63)),
+        "timeout_s": int(a.get("timeout_s", 240)),
+        "max_age_s": int(a.get("max_age_s", 3600)),
+    }
+
+
 def get_agent_nimbus_onset():
     """Nimbus lookup limits: report-search days, recipe lookback hours, source-frame count,
     and maximum publication-to-report gap for bug notes and owner routing (``note_hours``)."""

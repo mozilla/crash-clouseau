@@ -1,0 +1,239 @@
+# This Source Code Form is subject to the terms of the Mozilla Public
+# License, v. 2.0. If a copy of the MPL was not distributed with this file,
+# You can obtain one at http://mozilla.org/MPL/2.0/.
+
+"""Read Firefox desktop crash pings through STMO (Redash).
+
+Mozilla's ingester samples one major version per channel per day. A utility ping with
+multiple actors can enter multiple strata.
+See https://github.com/mozilla/crash-ping-ingest/blob/main/download.sql
+"""
+import base64
+import math
+import re
+import time
+from datetime import date, timedelta
+
+from urllib3.util import Timeout
+
+from crashclouseau import config, net
+from crashclouseau.logger import logger
+
+_CHANNELS = ("nightly", "beta", "release")
+_DESKTOP_OS = "('Windows', 'Mac', 'Linux')"
+_POLL_S = 2
+_CACHE: dict = {}
+_CACHE_TTL_S = 3600
+
+
+def _literal(text):
+    """Encode arbitrary text as a BigQuery string expression."""
+    encoded = base64.b64encode(str(text).encode("utf-8")).decode("ascii")
+    return "SAFE_CONVERT_BYTES_TO_STRING(FROM_BASE64('{}'))".format(encoded)
+
+
+def query(sql, max_age=None, timeout_s=None):
+    """Return STMO rows, or ``None`` if queries are disabled or the query fails.
+
+    ``timeout_s`` can shorten the deadline for starting requests and accepting results."""
+    cfg = config.get_crash_pings()
+    if not cfg["enabled"]:
+        return None
+    headers = {"Authorization": "Key " + cfg["key"]}
+    base = cfg["url"].rstrip("/")
+    wait = cfg["timeout_s"] if timeout_s is None else min(cfg["timeout_s"], timeout_s)
+    deadline = time.monotonic() + wait
+
+    def budget(cap):
+        left = deadline - time.monotonic()
+        if left <= 0:
+            raise TimeoutError
+        return min(cap, left)
+
+    def request(method, path, cap, **kwargs):
+        response = method(base + path, headers=headers, timeout=Timeout(total=budget(cap)),
+                          **kwargs)
+        response.raise_for_status()
+        body = response.json()
+        budget(cap)
+        return body
+
+    try:
+        body = request(net.post, "/api/query_results", 30, json={
+            "data_source_id": cfg["data_source_id"], "query": sql, "parameters": {},
+            "max_age": cfg["max_age_s"] if max_age is None else max_age})
+        result = body.get("query_result")
+        job = body.get("job") or {}
+        while result is None:
+            status = job.get("status")
+            if status == 3:
+                result = request(net.get, "/api/query_results/{}".format(job["query_result_id"]),
+                                 60)["query_result"]
+                break
+            if status in (4, 5) or not job.get("id"):
+                logger.warning("crashpings: query failed: %s", str(job.get("error"))[:300])
+                return None
+            time.sleep(budget(_POLL_S))
+            job = request(net.get, "/api/jobs/{}".format(job["id"]), 30).get("job") or {}
+        data = result.get("data") or {}
+        rows = data.get("rows") or []
+        logger.info("crashpings: %d rows, %s bytes scanned", len(rows),
+                    (data.get("metadata") or {}).get("data_scanned"))
+        return rows
+    except TimeoutError:
+        logger.warning("crashpings: query timed out after %ss", wait)
+        return None
+    except Exception:
+        logger.warning("crashpings: STMO request failed", exc_info=True)
+        return None
+
+
+def _cached(key, compute):
+    """Cache non-``None`` results, including empty results."""
+    now = time.monotonic()
+    cached = _CACHE.get(key)
+    if cached is not None and now - cached[0] < _CACHE_TTL_S:
+        return cached[1]
+    value = compute()
+    if value is not None:
+        for old in [k for k, (at, _) in _CACHE.items() if now - at >= _CACHE_TTL_S]:
+            _CACHE.pop(old, None)
+        _CACHE[key] = (time.monotonic(), value)
+    return value
+
+
+def _sample_ctes(channel, major, start, end):
+    """Weight sample rows by their stratum's population divided by its sample size."""
+    return """
+cfg AS (
+  SELECT id, date, count AS total
+  FROM `moz-fx-data-shared-prod.crash_ping_ingest_external.ingest_config`
+  WHERE channel = '{channel}' AND version = {major} AND os IN {os}
+    AND date BETWEEN '{start}' AND '{end}'),
+io AS (
+  SELECT document_id, signature, config_id, DATE(submission_timestamp) AS date
+  FROM `moz-fx-data-shared-prod.crash_ping_ingest_external.ingest_output`
+  WHERE DATE(submission_timestamp) BETWEEN '{start}' AND '{end}'),
+k AS (SELECT config_id, date, COUNT(*) AS sampled FROM io GROUP BY 1, 2),
+p AS (
+  SELECT document_id, client_info.client_id AS cid, crash_app_build AS build
+  FROM `moz-fx-data-shared-prod.telemetry.firefox_crashes`
+  WHERE DATE(submission_timestamp) BETWEEN '{start}' AND '{end}' AND normalized_app_id IS NULL),
+s AS (
+  SELECT io.signature, io.date, p.cid, p.build, cfg.total / k.sampled AS w
+  FROM io
+  JOIN cfg ON cfg.id = io.config_id AND cfg.date = io.date
+  JOIN k ON k.config_id = io.config_id AND k.date = io.date
+  LEFT JOIN p USING (document_id))""".format(
+        channel=channel, major=int(major), os=_DESKTOP_OS, start=start.isoformat(),
+        end=end.isoformat())
+
+
+def signature_counts(signature, channel, major, buildid, start, end):
+    """Estimate pings for one signature on major builds at or after ``buildid``."""
+    if channel not in _CHANNELS or not re.fullmatch(r"\d{14}", str(buildid or "")):
+        return None
+
+    def compute():
+        sql = """WITH {ctes}
+SELECT COUNT(*) AS sampled, SUM(w) AS est, COUNT(DISTINCT cid) AS clients,
+  MIN(date) AS first_day, MAX(date) AS last_day, MAX(w) AS max_weight
+FROM s WHERE signature = {sig} AND build >= '{buildid}'""".format(
+            ctes=_sample_ctes(channel, major, start, end), sig=_literal(signature), buildid=buildid)
+        rows = query(sql)
+        if rows is None:
+            return None
+        row = rows[0] if rows else {}
+        return {"sampled": int(row.get("sampled") or 0), "est": float(row.get("est") or 0),
+                "clients": int(row.get("clients") or 0),
+                "first_day": row.get("first_day"), "last_day": row.get("last_day"),
+                "max_weight": float(row.get("max_weight") or 0)}
+
+    out = _cached(("sig", signature, channel, int(major), buildid, start, end), compute)
+    return out if out and out["sampled"] else None
+
+
+def major_rates(channel, major, start, end, min_units=3):
+    """Estimate per-signature client-days and DAU-days from the sampled pings."""
+    if channel not in _CHANNELS or end < start:
+        return None
+    sql = """WITH {ctes},
+u AS (SELECT signature, date, cid, MAX(w) AS w FROM s GROUP BY 1, 2, 3),
+days AS (SELECT DISTINCT date FROM cfg),
+dau AS (
+  SELECT SUM(dau) AS dau_days
+  FROM `moz-fx-data-shared-prod.firefox_desktop.active_users_aggregates`
+  WHERE LOWER(channel) = '{channel}' AND app_version_major = {major}
+    AND submission_date BETWEEN '{start}' AND '{end}'
+    AND submission_date IN (SELECT date FROM days))
+SELECT signature, COUNT(*) AS units, COUNT(DISTINCT cid) AS clients, SUM(w) AS est,
+  SUM(w * w) AS var, (SELECT dau_days FROM dau) AS dau_days,
+  (SELECT COUNT(*) FROM days) AS n_days, (SELECT MIN(date) FROM days) AS first_day,
+  (SELECT MAX(date) FROM days) AS last_day
+FROM u GROUP BY 1 HAVING COUNT(*) >= {min_units}""".format(
+        ctes=_sample_ctes(channel, major, start, end), channel=channel, major=int(major),
+        start=start.isoformat(), end=end.isoformat(), min_units=int(min_units))
+
+    def compute():
+        rows = query(sql, max_age=86400 if end < date.today() - timedelta(days=2) else None)
+        if not rows:
+            return None
+        head = rows[0]
+        if not head.get("dau_days"):
+            return None
+        return {"days": int(head.get("n_days") or 0), "first_day": head.get("first_day"),
+                "last_day": head.get("last_day"), "dau_days": float(head["dau_days"]),
+                "signatures": {r["signature"]: {k: float(r[k] or 0) if k in ("est", "var")
+                                                else int(r[k] or 0)
+                                                for k in ("units", "clients", "est", "var")}
+                               for r in rows if r.get("signature")}}
+
+    return _cached(("major", channel, int(major), start, end, int(min_units)), compute)
+
+
+def score(before, now, z_min, ratio, min_clients, min_units):
+    """Score changes in estimated client-days per DAU-day for signatures with baseline data."""
+    ea, eb = before.get("dau_days") or 0, now.get("dau_days") or 0
+    if ea <= 0 or eb <= 0:
+        return []
+    out = []
+    for signature, b in (now.get("signatures") or {}).items():
+        a = (before.get("signatures") or {}).get(signature)
+        if not a or a["units"] < min_units or b["clients"] < min_clients or a["est"] <= 0:
+            continue
+        ra, rb = a["est"] / ea, b["est"] / eb
+        spread = math.sqrt(b["var"] / eb ** 2 + a["var"] / ea ** 2)
+        if spread <= 0:
+            continue
+        z, r = (rb - ra) / spread, rb / ra
+        if z >= z_min and r >= ratio:
+            out.append({"signature": signature, "clients": b["clients"],
+                        "from_clients": a["clients"], "est": round(b["est"]),
+                        "from_est": round(a["est"]),
+                        "per_million": round(1e6 * rb, 2), "from_per_million": round(1e6 * ra, 2),
+                        "ratio": round(r, 2), "z": round(z, 2)})
+    return sorted(out, key=lambda f: -f["z"])
+
+
+def version_step(channel, major, from_major, release_day, from_release_day, today, cfg):
+    """Compare the new major through yesterday with the previous major before the release."""
+    yesterday = today - timedelta(days=1)
+    now = major_rates(channel, major, release_day, yesterday, cfg["min_units"])
+    before = major_rates(channel, from_major, from_release_day,
+                         release_day - timedelta(days=1), cfg["min_units"])
+    if now is None or before is None:
+        return None
+    return {"days": now["days"], "first_day": now["first_day"], "last_day": now["last_day"],
+            "from_days": before["days"], "from_first_day": before["first_day"],
+            "from_last_day": before["last_day"],
+            "fires": score(before, now, cfg["z_min"], cfg["ratio"], cfg["min_clients"],
+                           cfg["min_units"])}
+
+
+def round_estimate(value):
+    """Round to an integer, keeping two significant digits for estimates of 100 or more."""
+    value = float(value or 0)
+    if value < 100:
+        return int(round(value))
+    digits = int(math.floor(math.log10(value))) - 1
+    return int(round(value, -digits))
