@@ -682,12 +682,11 @@ def _close_raptor_lake_bug(bug_id, token, fresh=False):
     return {"close_pending": False, "resolution": "INVALID"}
 
 
-# Reuse successful scans for the UTC day; later sweeps handle remaining firings.
 _VERSION_SCANS: dict = {}
 
 
 def _version_scan(product, channel, vcfg):
-    """Cache today's scan; retry failed reads on subsequent calls."""
+    """Cache successful report scans for the UTC day and refresh pings separately."""
     today = datetime.now(timezone.utc).date()
     for key in [k for k in _VERSION_SCANS if k[2] != today]:
         del _VERSION_SCANS[key]
@@ -697,7 +696,7 @@ def _version_scan(product, channel, vcfg):
         if result is None:
             return None
         _VERSION_SCANS[key] = result
-    return _VERSION_SCANS[key]
+    return versionstep.with_pings(_VERSION_SCANS[key], vcfg)
 
 
 def _sweep_version_steps(product, channel, cfg, room):
@@ -724,11 +723,13 @@ def _sweep_version_steps(product, channel, cfg, room):
             signature = fire["signature"]
             if config.is_ignored_signature(signature) or sigfamily.has_windows_symbol_gap(signature):
                 continue
-            if models.SpikeEscalation.for_pair(signature, product, channel, day) is not None:
+            waiting = models.SpikeEscalation.for_pair(signature, product, channel, day)
+            if waiting is not None and not waiting.awaiting_report:
                 continue
             siblings = sorted(set(utils.lambda_siblings(signature)) | {signature})
             since = now - timedelta(days=cfg["once_per_days"])
-            if models.SpikeEscalation.latest_for_signature(siblings, product, channel, since):
+            latest = models.SpikeEscalation.latest_for_signature(siblings, product, channel, since)
+            if latest is not None and (waiting is None or latest.id != waiting.id):
                 continue
             spike = versionstep.spike_facts(result, fire, vcfg)
             payload = {"spike": spike, "siblings": siblings,
@@ -744,16 +745,17 @@ def _sweep_version_steps(product, channel, cfg, room):
                 continue
             sample = versionstep.sample_uuid(product, channel, siblings, result["major"], day,
                                              fire.get("version"))
+            ping_only = fire.get("source") == "pings"
             if sample is None:
-                if fire.get("source") == "pings" and not fire.get("installs"):
-                    row = models.SpikeEscalation.create(
+                if ping_only and waiting is None and fire.get("installs") == 0:
+                    models.SpikeEscalation.create(
                         signature, product, channel, day, kind=spike["kind"], payload=dict(
-                            payload, skipped="recorded only: crash pings rose but no crash "
-                            "report of {} is on Socorro to analyse".format(result["major"])))
-                    row.set_status("done")
+                            payload, awaiting_report=True, skipped="recorded only: crash "
+                            "pings rose but no crash report of {} is on Socorro to analyse"
+                            .format(result["major"])))
                 continue
             # Give report-based escalations priority as the budget fills.
-            if fire.get("source") == "pings" and budget <= cfg["breaker_runs_per_day"] // 2:
+            if ping_only and budget <= cfg["breaker_runs_per_day"] // 2:
                 continue
             uuid, picked = sample
             runs = classic_runs(siblings, picked, channel)

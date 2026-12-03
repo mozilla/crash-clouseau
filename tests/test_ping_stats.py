@@ -137,6 +137,17 @@ class PrefetchTest(unittest.TestCase):
         self.prefetch.assert_called_once_with("u-1", INFO, timeout_s=None)
         self.assertEqual([call[0] for call in self.calls.mock_calls], ["prefetch", "lock", "file"])
 
+    def test_prefetch_spends_only_the_spare_lock_wait(self):
+        with mock.patch.object(bugzilla_apply.time, "monotonic", side_effect=[100, 220]):
+            self._file(lock_wait=600)
+        self.prefetch.assert_called_once_with("u-1", INFO, timeout_s=300)
+        self.lock.assert_called_once_with(480)
+
+    def test_no_spare_wait_skips_prefetch(self):
+        self._file(lock_wait=320)
+        self.prefetch.assert_not_called()
+        self.lock.assert_called_once_with(320)
+
     def test_dry_runs_do_not_read_stmo(self):
         with mock.patch.object(bugzilla_apply, "_autofile_dry_run", return_value={}):
             self._file(dry_run=True)

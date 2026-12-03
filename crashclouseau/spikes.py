@@ -377,8 +377,8 @@ def _ping_step_sentence(spike, product):
         return None
     return (
         "Crash pings, which Firefox sends whether or not a crash report is submitted, show {} "
-        "crashing clients per million daily users on {} {} ({} days from {}) against {} on {} "
-        "({} days from {}): {}x (z = {}; {:,} sampled clients).".format(
+        "crash pings per million daily users on {} {} ({} days from {}) against {} on {} "
+        "({} days from {}): {}x (z = {}; sampled from {:,} clients).".format(
             pings.get("per_million"), product, spike.get("major"), pings.get("days"),
             pings.get("first_day"), pings.get("from_per_million"), spike.get("from_major"),
             pings.get("from_days"), pings.get("from_first_day"), pings.get("ratio"),

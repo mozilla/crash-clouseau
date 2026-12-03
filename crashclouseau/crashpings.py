@@ -122,7 +122,8 @@ p AS (
   FROM `moz-fx-data-shared-prod.telemetry.firefox_crashes`
   WHERE DATE(submission_timestamp) BETWEEN '{start}' AND '{end}' AND normalized_app_id IS NULL),
 s AS (
-  SELECT io.signature, io.date, p.cid, p.build, cfg.total / k.sampled AS w
+  SELECT io.document_id AS doc, io.signature, io.date, p.cid, p.build,
+    cfg.total / k.sampled AS w
   FROM io
   JOIN cfg ON cfg.id = io.config_id AND cfg.date = io.date
   JOIN k ON k.config_id = io.config_id AND k.date = io.date
@@ -161,27 +162,36 @@ FROM s WHERE signature = {sig} AND build >= '{buildid}'""".format(
 
 
 def major_rates(channel, major, start, end, min_units=3):
-    """Estimate per-signature client-days and DAU-days from the sampled pings."""
+    """Estimate per-signature pings and DAU-days on dates with ping samples.
+
+    Use squared client totals as a variance proxy so repeat crashes from one client
+    widen the estimated spread. Rows without a client ID are grouped by document ID."""
     if channel not in _CHANNELS or end < start:
         return None
-    sql = """WITH {ctes},
-u AS (SELECT signature, date, cid, MAX(w) AS w FROM s GROUP BY 1, 2, 3),
+
+    def compute():
+        sql = """WITH {ctes},
 days AS (SELECT DISTINCT date FROM cfg),
 dau AS (
   SELECT SUM(dau) AS dau_days
   FROM `moz-fx-data-shared-prod.firefox_desktop.active_users_aggregates`
   WHERE LOWER(channel) = '{channel}' AND app_version_major = {major}
     AND submission_date BETWEEN '{start}' AND '{end}'
-    AND submission_date IN (SELECT date FROM days))
-SELECT signature, COUNT(*) AS units, COUNT(DISTINCT cid) AS clients, SUM(w) AS est,
-  SUM(w * w) AS var, (SELECT dau_days FROM dau) AS dau_days,
-  (SELECT COUNT(*) FROM days) AS n_days, (SELECT MIN(date) FROM days) AS first_day,
-  (SELECT MAX(date) FROM days) AS last_day
-FROM u GROUP BY 1 HAVING COUNT(*) >= {min_units}""".format(
-        ctes=_sample_ctes(channel, major, start, end), channel=channel, major=int(major),
-        start=start.isoformat(), end=end.isoformat(), min_units=int(min_units))
-
-    def compute():
+    AND submission_date IN (SELECT date FROM days)),
+exposure AS (
+  SELECT COUNT(*) AS n_days, MIN(date) AS first_day, MAX(date) AS last_day
+  FROM days),
+by_client AS (
+  SELECT signature, cid, COUNT(*) AS n, SUM(w) AS w
+  FROM s WHERE date IN (SELECT date FROM days)
+  GROUP BY signature, cid, CASE WHEN cid IS NULL THEN doc END),
+by_signature AS (
+  SELECT signature, SUM(n) AS units, COUNT(DISTINCT cid) AS clients,
+    SUM(w) AS est, SUM(w * w) AS var
+  FROM by_client GROUP BY signature HAVING SUM(n) >= {min_units})
+SELECT * FROM by_signature CROSS JOIN exposure CROSS JOIN dau""".format(
+            ctes=_sample_ctes(channel, major, start, end), channel=channel, major=int(major),
+            start=start.isoformat(), end=end.isoformat(), min_units=int(min_units))
         rows = query(sql, max_age=86400 if end < date.today() - timedelta(days=2) else None)
         if not rows:
             return None
@@ -199,7 +209,7 @@ FROM u GROUP BY 1 HAVING COUNT(*) >= {min_units}""".format(
 
 
 def score(before, now, z_min, ratio, min_clients, min_units):
-    """Score changes in estimated client-days per DAU-day for signatures with baseline data."""
+    """Find increases in pings per DAU-day among signatures with baseline data."""
     ea, eb = before.get("dau_days") or 0, now.get("dau_days") or 0
     if ea <= 0 or eb <= 0:
         return []

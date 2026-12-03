@@ -174,7 +174,36 @@ def _major(dau_days, signatures):
         s: {"units": u, "clients": c, "est": e, "var": v} for s, (u, c, e, v) in signatures.items()}}
 
 
+class MajorRatesTest(unittest.TestCase):
+    def setUp(self):
+        crashpings._CACHE.clear()
+
+    def test_weights_pings_and_clusters_the_variance_by_client(self):
+        rows = [{"signature": "a", "units": 40, "clients": 2, "est": 400.0, "var": 80000.0,
+                 "dau_days": 1e6, "n_days": 2, "first_day": "2026-12-01",
+                 "last_day": "2026-12-02"}]
+        with mock.patch.object(crashpings, "query", return_value=rows) as q:
+            out = crashpings.major_rates("release", 161, date(2026, 12, 1), date(2026, 12, 2))
+        self.assertEqual(out["signatures"]["a"], {"units": 40, "clients": 2, "est": 400.0,
+                                                  "var": 80000.0})
+        sql = q.call_args.args[0]
+        self.assertIn("GROUP BY signature, cid, CASE WHEN cid IS NULL THEN doc END", sql)
+        self.assertIn("SUM(n) AS units", sql)
+        self.assertIn("HAVING SUM(n) >= 3", sql)
+
+    def test_no_exposure_is_none(self):
+        with mock.patch.object(crashpings, "query", return_value=[{"signature": "a",
+                                                                   "dau_days": None}]):
+            self.assertIsNone(crashpings.major_rates("release", 161, date(2026, 12, 1),
+                                                     date(2026, 12, 2)))
+
+
 class ScoreTest(unittest.TestCase):
+    def test_one_looping_client_does_not_fire(self):
+        before = _major(1e8, {"a": (100, 100, 1000.0, 1000.0 * 10)})
+        now = _major(1e8, {"a": (300, 100, 3000.0, 99 * 100.0 + 2000.0 ** 2)})
+        self.assertEqual(crashpings.score(before, now, 5, 2, 100, 3), [])
+
     def test_rise_per_dau_fires(self):
         before = _major(1e8, {"a": (100, 100, 1000.0, 50000.0), "b": (500, 500, 10000.0, 5e5)})
         now = _major(5e7, {"a": (300, 300, 3000.0, 150000.0), "b": (250, 250, 5000.0, 2.5e5)})

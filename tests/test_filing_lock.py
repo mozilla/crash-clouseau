@@ -147,9 +147,10 @@ class TestTheFilingLock(unittest.TestCase):
         self.assertEqual(bugzilla_apply.filing_lock_wait(None), bugzilla_apply._FILING_LOCK_WAIT_S)
         self.assertEqual(bugzilla_apply.filing_lock_wait(2000), 2000)
         self.assertEqual(bugzilla_apply.filing_lock_wait(-5), 0)
-        with mock.patch.object(bugzilla_apply, "_autofile_bug", return_value={}):
+        with mock.patch.object(bugzilla_apply, "_autofile_bug", return_value={}), \
+                mock.patch("crashclouseau.report_bug.prefetch_ping_counts"):
             _file(lock_wait=2000)
-        self.assertEqual(self.conn.requests[-1]["blocking_timeout"], 2000)
+        self.assertAlmostEqual(self.conn.requests[-1]["blocking_timeout"], 2000, delta=1)
 
     def test_an_unreachable_redis_files_without_the_lock(self):
         broken = mock.Mock()

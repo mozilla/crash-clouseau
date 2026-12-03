@@ -36,6 +36,7 @@ import contextvars
 import os
 import re
 import threading
+import time
 from datetime import datetime, timedelta, timezone
 from itertools import islice
 
@@ -3360,6 +3361,7 @@ _FILING_LOCK_KEY = "clouseau:filing:lock"
 _FILING_LOCK_TTL_S = 120
 _FILING_LOCK_RENEW_S = 30
 _FILING_LOCK_WAIT_S = 300
+_PING_PREFETCH_MIN_S = 30
 FILING_LOCK_BUSY = "another filing held the filing lock for {:.0f}s; not risking a duplicate"
 
 
@@ -3469,8 +3471,13 @@ def autofile_bug(uuid, uuid_info, stack, dossier, verdict, confidence, dry_run=F
                              floor_waiver=floor_waiver)
     from crashclouseau import report_bug
 
-    # Prefetch before the lock so other filings can proceed during the STMO read.
-    report_bug.prefetch_ping_counts(uuid, uuid_info, timeout_s=None)
+    # Prefetch outside the filing lock, budgeting from time above the default lock wait.
+    spare = None if lock_wait is None else lock_wait - _FILING_LOCK_WAIT_S
+    if spare is None or spare >= _PING_PREFETCH_MIN_S:
+        started = time.monotonic()
+        report_bug.prefetch_ping_counts(uuid, uuid_info, timeout_s=spare)
+        if lock_wait is not None:
+            lock_wait -= time.monotonic() - started
     with filing_lock(lock_wait) as held:
         if not held:
             return {"filed": False, "skipped": FILING_LOCK_BUSY.format(filing_lock_wait(lock_wait))}

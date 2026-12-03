@@ -8,6 +8,7 @@ Compare the current major's first days with the previous major's release period.
 """
 
 import math
+import time
 from datetime import datetime, timedelta, timezone
 
 from . import config, crashpings, sigage, spikes, utils
@@ -156,20 +157,36 @@ def carrier_version(sig_versions, all_versions, a, a_total, z_min, ratio):
     return best[1] if best else None
 
 
-def period_installs(product, channel, major, start, end, signatures=None):
-    """Count distinct install times on ``[start, end)``, optionally filtered by signatures.
+def period_counts(product, channel, major, start, end, signatures=None):
+    """Count reports and distinct install times on ``[start, end)``.
 
-    Return ``None`` if the count cannot be read."""
+    Return ``(reports, installs)``, with ``None`` for either unavailable count."""
     params = dict(_query_params(product, channel, start, end, major),
                   _facets="_cardinality.install_time")
     if signatures:
         params["signature"] = ["=" + s for s in signatures]
+
+    def number(value):
+        try:
+            return int(value)
+        except (TypeError, ValueError):
+            return None
+
     try:
-        return int(spikes._search(params)["facets"]["cardinality_install_time"]["value"])
+        data = spikes._search(params) or {}
+        facet = (data.get("facets") or {}).get("cardinality_install_time") or {}
+        return number(data.get("total")), number(facet.get("value"))
     except Exception:
-        logger.warning("versionstep: cannot read %s %s %s installations of %s", product,
-                       channel, major, (signatures or ["all"])[:1], exc_info=True)
-        return None
+        logger.warning("versionstep: cannot read %s %s %s counts of %s", product, channel,
+                       major, (signatures or ["all"])[:1], exc_info=True)
+        return None, None
+
+
+def period_installs(product, channel, major, start, end, signatures=None):
+    """Count distinct install times on ``[start, end)``, optionally filtered by signatures.
+
+    Return ``None`` if the count cannot be read."""
+    return period_counts(product, channel, major, start, end, signatures)[1]
 
 
 def concurrent(a, a_total, b, b_total, ratio):
@@ -209,9 +226,9 @@ def score(before, now, z_min, ratio, min_installs):
 
 
 def scan(product, channel, today=None, cfg=None):
-    """Return the current major's step against the previous major, or ``None`` on a failed read.
+    """Compare consecutive majors using Socorro reports. Return ``None`` on a failed read.
 
-    ``fires`` is empty outside ``[first_day, last_day]`` of the current major's release."""
+    ``fires`` is empty outside the configured release-age window."""
     cfg = cfg or config.get_version_step()
     today = today or datetime.now(timezone.utc).date()
     days = release_days(product, channel, today)
@@ -234,71 +251,116 @@ def scan(product, channel, today=None, cfg=None):
     if before is None or now is None:
         return None
     fires = score(before, now, cfg["z_min"], cfg["ratio"], cfg["min_installs"])
-    spans = {prev: (days[prev], days[cur]), cur: (days[cur], today)}
-    pcfg = cfg.get("pings") or {}
-    if product == "Firefox" and pcfg.get("enabled"):
-        step = crashpings.version_step(channel, cur, prev, days[cur], days[prev], today, pcfg)
-        if step is not None:
-            out["pings"] = {k: v for k, v in step.items() if k != "fires"}
-            fires = merge_pings(fires, step, product, channel, spans, before, now)
-    out.update(installs=now["installs"], from_installs=before["installs"], fires=fires)
-    if not fires:
-        return out
-    all_daily = {m: daily_installs(product, channel, m, *span)
-                 for m, span in spans.items()}
-    by_version = _query_params(product, channel, days[cur], today, cur)
-    all_versions = _versions(by_version)
-    # Query each signature directly: capped facets can omit nonzero counts.
-    during = period_installs(product, channel, prev, days[cur], today)
+    out.update(installs=now["installs"], from_installs=before["installs"], fires=fires,
+               context={"spans": {prev: (days[prev], days[cur]), cur: (days[cur], today)},
+                        "counts": {prev: before, cur: now}, "ping_fires": {}})
     for fire in fires:
-        same = (period_installs(product, channel, prev, days[cur], today, [fire["signature"]])
-                if during else None)
-        fire["concurrent"] = concurrent(fire["from_installs"], before["installs"], same, during,
-                                        cfg["ratio"])
-        sig_versions = (_versions(dict(by_version, signature=["=" + fire["signature"]]))
-                        if all_versions is not None and fire["from_installs"] else None)
-        fire["version"] = (carrier_version(sig_versions, all_versions, fire["from_installs"],
-                                           before["installs"], cfg["z_min"], cfg["ratio"])
-                           if sig_versions is not None else None)
-        sig_daily = {m: daily_installs(product, channel, m, *span, [fire["signature"]])
-                     for m, span in spans.items()}
-        readable = all(v is not None for series in (all_daily, sig_daily) for v in series.values())
-        fire["onset"] = (onset(sig_daily, all_daily, prev, cur, cfg["ratio"])
-                         if readable else {"kind": "unresolved"})
+        _enrich(out, fire, cfg)
     return out
 
 
-def merge_pings(fires, step, product, channel, spans, before, now):
-    """Attach crash-ping facts to Socorro fires; append ping-only fires after them.
+def _enrich(result, fire, cfg):
+    """Reuse channel totals while computing per-signature details."""
+    product, channel = result["product"], result["channel"]
+    prev, cur = result["from_major"], result["major"]
+    context = result["context"]
+    spans = context["spans"]
+    start, end = spans[cur]
+    if "details" not in context:
+        by_version = _query_params(product, channel, start, end, cur)
+        all_daily = {major: daily_installs(product, channel, major, *span)
+                     for major, span in spans.items()}
+        context["details"] = (all_daily, by_version, _versions(by_version),
+                              period_installs(product, channel, prev, start, end))
+    all_daily, by_version, all_versions, during = context["details"]
+    signature = fire["signature"]
+    sigs = [signature]
+    before = fire["from_installs"]
+    previous_total = result["from_installs"]
+    same = period_installs(product, channel, prev, start, end, sigs) if during else None
+    sig_versions = (_versions(dict(by_version, signature=["=" + signature]))
+                    if all_versions is not None and before else None)
+    sig_daily = {major: daily_installs(product, channel, major, *span, sigs)
+                 for major, span in spans.items()}
+    readable = all(days is not None for series in (all_daily, sig_daily)
+                   for days in series.values())
+    fire.update(
+        concurrent=concurrent(before, previous_total, same, during, cfg["ratio"]),
+        version=carrier_version(sig_versions, all_versions, before, previous_total,
+                                cfg["z_min"], cfg["ratio"]) if sig_versions is not None else None,
+        onset=onset(sig_daily, all_daily, prev, cur, cfg["ratio"]) if readable
+        else {"kind": "unresolved"},
+    )
 
-    A ping-only fire carries the Socorro counts of both periods, read directly when the
-    signature facets omit them, and ``source="pings"``."""
-    periods = {k: v for k, v in step.items() if k != "fires"}
-    by_signature = {f["signature"]: f for f in fires}
-    (prev, prev_span), (cur, cur_span) = sorted(spans.items())
-    out = list(fires)
-    for ping in step["fires"]:
-        signature = ping["signature"]
-        facts = dict(ping, **periods)
-        if signature in by_signature:
-            by_signature[signature]["pings"] = facts
-            continue
-        counts = []
-        for data, major, span in ((now, cur, cur_span), (before, prev, prev_span)):
-            found = (data.get("signatures") or {}).get(signature)
-            if found is None:
-                found = [0, period_installs(product, channel, major, *span, [signature]) or 0]
-            counts.append(found)
-        (reports, b), (from_reports, a) = counts
-        z = r = None
-        if a and b:
-            z, r = _excess(a, before["installs"], b, now["installs"])
-        out.append({"signature": signature, "installs": b, "reports": reports,
-                    "from_installs": a, "from_reports": from_reports,
-                    "ratio": round(r, 2) if r is not None else None,
-                    "z": round(z, 2) if z is not None else None,
-                    "source": "pings", "pings": facts})
-    return out
+
+_PINGS_RETRY_S = 3600
+
+
+def with_pings(result, cfg=None):
+    """Retry hourly until yesterday is present in both datasets. Keep the last successful merge."""
+    cfg = cfg or config.get_version_step()
+    context = (result or {}).get("context")
+    pcfg = cfg.get("pings") or {}
+    if context is None or result["product"] != "Firefox" or not pcfg.get("enabled"):
+        return result
+
+    retry_at, merged = context.get("ping_scan", (float("-inf"), None))
+    now = time.monotonic()
+    if now < retry_at:
+        return merged if merged is not None else result
+
+    major = result["major"]
+    today = context["spans"][major][1]
+    step = crashpings.version_step(result["channel"], major, result["from_major"],
+                                   result["release_day"], result["from_release_day"], today, pcfg)
+    retry_at = now + _PINGS_RETRY_S
+    if step is not None:
+        merged = _merge_pings(result, step, cfg)
+        yesterday = (today - timedelta(days=1)).isoformat()
+        if str(step["last_day"])[:10] == yesterday:
+            retry_at = float("inf")
+    context["ping_scan"] = retry_at, merged
+    return merged if merged is not None else result
+
+
+def _merge_pings(result, step, cfg):
+    """Keep Socorro fires first so they get priority in the sweep."""
+    periods = {key: value for key, value in step.items() if key != "fires"}
+    pings = {ping["signature"]: dict(ping, **periods) for ping in step["fires"]}
+    fires = []
+    for fire in result["fires"]:
+        ping = pings.pop(fire["signature"], None)
+        fires.append(dict(fire, pings=ping) if ping is not None else fire)
+    cached = result["context"]["ping_fires"]
+    for signature, ping in pings.items():
+        if signature not in cached:
+            fire = _ping_fire(result, signature)
+            _enrich(result, fire, cfg)
+            cached[signature] = fire
+        fires.append(dict(cached[signature], pings=ping))
+    merged = {key: value for key, value in result.items() if key != "context"}
+    return dict(merged, fires=fires, pings=periods)
+
+
+def _ping_fire(result, signature):
+    """Look up counts omitted from the capped Socorro facets."""
+    context = result["context"]
+    counts = []
+    for major in (result["major"], result["from_major"]):
+        data = context["counts"][major]
+        found = (data.get("signatures") or {}).get(signature)
+        if found is None:
+            found = period_counts(result["product"], result["channel"], major,
+                                  *context["spans"][major], [signature])
+        counts.append(found)
+    (reports, installs), (from_reports, from_installs) = counts
+    z = ratio = None
+    if installs and from_installs and result["installs"] and result["from_installs"]:
+        z, ratio = _excess(from_installs, result["from_installs"], installs, result["installs"])
+    return {"signature": signature, "source": "pings", "installs": installs, "reports": reports,
+            "from_installs": from_installs, "from_reports": from_reports,
+            "ratio": round(ratio, 2) if ratio is not None else None,
+            "z": round(z, 2) if z is not None else None}
 
 
 def spike_facts(result, fire, cfg):

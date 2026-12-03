@@ -1523,6 +1523,7 @@ class TestRepeatComments(_FilerBase):
 
 class _FakeEscalation:
     def __init__(self, **kw):
+        self.payload = {}
         self.__dict__.update(kw)
         self.statuses = []
 
@@ -1532,6 +1533,31 @@ class _FakeEscalation:
 
     def merge_payload(self, values, commit=True):
         self.payload = dict(self.payload or {}, **(values or {}))
+
+    awaiting_report = models.SpikeEscalation.awaiting_report
+
+
+class TestEscalationRows(unittest.TestCase):
+    PAIR = ("s", "Firefox", "release", date(2026, 9, 1))
+
+    def test_waiting_row_is_recorded_and_promoted_in_place(self):
+        escalation = models.SpikeEscalation
+        with mock.patch.object(escalation, "for_pair", return_value=None) as find, \
+                mock.patch.object(models.db.session, "add") as add, \
+                mock.patch.object(models.db.session, "commit"):
+            row = escalation.create(*self.PAIR, kind="version_step",
+                                    payload={"awaiting_report": True})
+            self.assertEqual(row.status, "done")
+            self.assertTrue(row.awaiting_report)
+            find.return_value = row
+            self.assertIs(escalation.create(*self.PAIR), row)
+            promoted = escalation.create(*self.PAIR, buildid="20260901000000", uuid="u",
+                                         payload={"spike": {"kind": "build_day"}})
+        self.assertIs(promoted, row)
+        self.assertEqual((row.status, row.kind, row.uuid), ("pending", "build_day", "u"))
+        self.assertFalse(row.awaiting_report)
+        add.assert_called_once_with(row)
+
 
 
 class TestTheSweep(unittest.TestCase):

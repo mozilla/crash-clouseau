@@ -465,10 +465,11 @@ class TestTheSweep(unittest.TestCase):
         self.assertIn("recorded only", row.payload["skipped"])
 
     def test_an_escalated_pair_or_a_recent_escalation_is_left_alone(self):
-        with mock.patch.object(models.SpikeEscalation, "for_pair", return_value=object()):
+        with mock.patch.object(models.SpikeEscalation, "for_pair",
+                               return_value=_FakeEscalation(id=9, payload={})):
             self.assertEqual(se._sweep_version_steps("Firefox", "release", self.cfg, 2), 0)
         with mock.patch.object(models.SpikeEscalation, "latest_for_signature",
-                               return_value=object()):
+                               return_value=_FakeEscalation(id=9, payload={})):
             self.assertEqual(se._sweep_version_steps("Firefox", "release", self.cfg, 2), 0)
         self.escalate.assert_not_called()
         self.assertEqual(self.created, [])
@@ -619,49 +620,116 @@ class TestPingArm(unittest.TestCase):
     DAYS = TestScan.DAYS
     BEFORE = {"installs": 165000, "signatures": {SIG: [522, 507], "mtx_do_lock": [3, 2]}}
     NOW = {"installs": 50000, "signatures": {SIG: [812, 241]}}
+    TODAY = date(2026, 10, 6)
 
     def setUp(self):
         self.enterContext(mock.patch.object(versionstep, "release_days", return_value=self.DAYS))
         self.enterContext(mock.patch.object(versionstep, "installs",
                                             side_effect=[self.BEFORE, self.NOW]))
-        self.during = self.enterContext(mock.patch.object(
-            versionstep, "period_installs", return_value=None))
-        self.enterContext(mock.patch.object(versionstep, "daily_installs", return_value=None))
+        self.enterContext(mock.patch.object(versionstep, "period_installs", return_value=None))
+        self.counts = self.enterContext(mock.patch.object(
+            versionstep, "period_counts", return_value=(0, 0)))
+        self.daily = self.enterContext(mock.patch.object(versionstep, "daily_installs",
+                                                         return_value=None))
         self.enterContext(mock.patch.object(versionstep, "_versions", return_value=None))
         self.step = self.enterContext(mock.patch.object(
             versionstep.crashpings, "version_step",
             return_value=dict(PING_STEP, fires=[dict(PING, signature=SIG), PING])))
+        self.clock = self.enterContext(mock.patch.object(versionstep.time, "monotonic",
+                                                         return_value=0))
+
+    def _scan(self, cfg=CFG, product="Firefox"):
+        return versionstep.scan(product, "release", self.TODAY, cfg)
+
+    def test_the_scan_reads_no_pings(self):
+        result = self._scan()
+        self.step.assert_not_called()
+        self.assertEqual([f["signature"] for f in result["fires"]], [SIG])
 
     def test_pings_annotate_and_extend_the_report_fires(self):
-        result = versionstep.scan("Firefox", "release", date(2026, 10, 6), CFG)
+        result = self._scan()
+        merged = versionstep.with_pings(result, CFG)
         self.step.assert_called_once_with("release", 157, 156, date(2026, 9, 29),
-                                          date(2026, 9, 15), date(2026, 10, 6), CFG["pings"])
-        both, only = result["fires"]
+                                          date(2026, 9, 15), self.TODAY, CFG["pings"])
+        both, only = merged["fires"]
         self.assertEqual((both["signature"], both["ratio"], both["pings"]["ratio"]),
                          (SIG, 1.57, 192.28))
         self.assertNotIn("source", both)
         self.assertEqual((only["signature"], only["source"], only["from_installs"],
-                          only["installs"], only["ratio"], only["version"]),
-                         ("mtx_do_lock", "pings", 2, 0, None, None))
+                          only["installs"], only["reports"], only["ratio"], only["version"]),
+                         ("mtx_do_lock", "pings", 2, 0, 0, None, None))
         self.assertEqual(only["pings"]["from_first_day"], "2026-09-15")
-        self.during.assert_any_call("Firefox", "release", 157, date(2026, 9, 29),
-                                    date(2026, 10, 6), ["mtx_do_lock"])
-        self.assertEqual(result["pings"]["days"], 7)
+        self.counts.assert_called_once_with("Firefox", "release", 157, date(2026, 9, 29),
+                                            self.TODAY, ["mtx_do_lock"])
+        self.assertEqual(merged["pings"]["days"], 7)
+        self.assertNotIn("pings", result["fires"][0])
+        self.assertNotIn("pings", result)
 
-    def test_off_or_unread_keeps_the_report_fires(self):
-        for cfg, step in ((dict(CFG, pings=dict(CFG["pings"], enabled=False)), PING_STEP),
-                          (CFG, None)):
-            with self.subTest(cfg=cfg["pings"]["enabled"]):
-                self.step.reset_mock(return_value=True)
-                self.step.return_value = step
-                versionstep.installs.side_effect = [self.BEFORE, self.NOW]
-                result = versionstep.scan("Firefox", "release", date(2026, 10, 6), cfg)
-                self.assertEqual([f["signature"] for f in result["fires"]], [SIG])
-                self.assertNotIn("pings", result["fires"][0])
+    def test_unread_counts_stay_unknown(self):
+        self.counts.return_value = (None, None)
+        only = versionstep.with_pings(self._scan(), CFG)["fires"][1]
+        self.assertEqual((only["installs"], only["reports"]), (None, None))
+        text = spikes.describe(versionstep.spike_facts(_result(), only, CFG), "release")
+        self.assertIn("this signature crashed an unknown number of the 50,000", text)
 
-    def test_only_firefox_reads_pings(self):
-        versionstep.scan("Fenix", "release", date(2026, 10, 6), CFG)
+    def test_merging_again_reads_no_socorro(self):
+        result = self._scan()
+        self.step.return_value = dict(self.step.return_value, last_day="2026-10-04")
+        merged = versionstep.with_pings(result, CFG)
+        self.assertIs(versionstep.with_pings(result, CFG), merged)
+        reads = (self.counts.call_count, self.daily.call_count)
+        self.clock.return_value = 2 * versionstep._PINGS_RETRY_S
+        versionstep.with_pings(result, CFG)
+        self.assertEqual(self.step.call_count, 2)
+        self.assertEqual((self.counts.call_count, self.daily.call_count), reads)
+
+    def test_a_failed_or_partial_step_is_read_again_hourly(self):
+        result = self._scan()
+        step = self.step.return_value
+        self.step.return_value = None
+        self.assertEqual(len(versionstep.with_pings(result, CFG)["fires"]), 1)
+        self.clock.return_value = 10
+        versionstep.with_pings(result, CFG)
+        self.assertEqual(self.step.call_count, 1)
+        for at, last_day, calls in ((3600, "2026-10-04", 2), (4000, "2026-10-05", 2),
+                                    (7300, "2026-10-05", 3), (20000, "2026-10-05", 3)):
+            self.clock.return_value = at
+            self.step.return_value = dict(step, last_day=last_day)
+            self.assertEqual(len(versionstep.with_pings(result, CFG)["fires"]), 2)
+            self.assertEqual(self.step.call_count, calls)
+
+    def test_a_failed_refresh_keeps_the_last_step(self):
+        result = self._scan()
+        self.step.return_value = dict(self.step.return_value, last_day="2026-10-04")
+        versionstep.with_pings(result, CFG)
+        self.step.return_value = None
+        self.clock.return_value = versionstep._PINGS_RETRY_S
+        self.assertEqual(len(versionstep.with_pings(result, CFG)["fires"]), 2)
+
+    def test_off_or_other_products_keep_the_report_fires(self):
+        off = dict(CFG, pings=dict(CFG["pings"], enabled=False))
+        result = self._scan()
+        self.assertIs(versionstep.with_pings(result, off), result)
+        versionstep.installs.side_effect = [self.BEFORE, self.NOW]
+        fenix = self._scan(product="Fenix")
+        self.assertIs(versionstep.with_pings(fenix, CFG), fenix)
+        self.assertIs(versionstep.with_pings(None, CFG), None)
         self.step.assert_not_called()
+
+
+class TestPeriodCounts(unittest.TestCase):
+    def test_reads_the_total_and_keeps_unknowns(self):
+        args = ("Firefox", "release", 157, date(2026, 9, 29), date(2026, 10, 6), ["s"])
+        for body, want in (({"total": 4, "facets": {"cardinality_install_time": {"value": 3}}},
+                            (4, 3)),
+                           ({"total": 4, "facets": {}}, (4, None)), (None, (None, None))):
+            with self.subTest(body=body), \
+                    mock.patch.object(versionstep.spikes, "_search", return_value=body) as q:
+                self.assertEqual(versionstep.period_counts(*args), want)
+            self.assertEqual(q.call_args.args[0]["signature"], ["=s"])
+        with mock.patch.object(versionstep.spikes, "_search", side_effect=RuntimeError):
+            self.assertEqual(versionstep.period_counts(*args), (None, None))
+            self.assertIsNone(versionstep.period_installs(*args))
 
 
 class TestPingText(unittest.TestCase):
@@ -673,11 +741,11 @@ class TestPingText(unittest.TestCase):
         self.assertEqual(spike["source"], "pings")
         self.assertEqual(spikes.describe(spike, "release"), (
             "Crash pings, which Firefox sends whether or not a crash report is submitted, show "
-            "448.87 crashing clients per million daily users on Firefox 157 (7 days from "
+            "448.87 crash pings per million daily users on Firefox 157 (7 days from "
             "2026-09-29) against 2.33 on 156 (14 days from 2026-09-15): 192.28x (z = 44.09; "
-            "2,004 sampled clients). Crash reports: Firefox 157, in its first 7 days on release "
-            "(2026-09-29 to 2026-10-05): this signature crashed 0 of the 50,000 installations "
-            "with a crash report (0 reports). Firefox 156, from its release on 2026-09-15 to "
+            "sampled from 2,004 clients). Crash reports: Firefox 157, in its first 7 days on "
+            "release (2026-09-29 to 2026-10-05): this signature crashed 0 of the 50,000 "
+            "installations with a crash report (0 reports). Firefox 156, from its release on 2026-09-15 to "
             "157's: 2 of 165,000 (3 reports). The daily counts do not show whether the rise "
             "began with the release."))
         from crashclouseau import html
@@ -694,46 +762,78 @@ class TestPingText(unittest.TestCase):
         sentence = spikes.describe(versionstep.spike_facts(_result(), fire, CFG), "release")
         self.assertIn("(binomial excess z = 6.1, bar 3.62). Crash pings, which Firefox sends",
                       sentence)
-        self.assertTrue(sentence.endswith("2,004 sampled clients). The daily counts do not show "
-                                          "whether the rise began with the release."))
+        self.assertTrue(sentence.endswith("sampled from 2,004 clients). The daily counts do "
+                                          "not show whether the rise began with the release."))
 
 
 class TestPingSweep(unittest.TestCase):
     setUp = TestTheSweep.setUp
 
     def _ping_result(self, installs):
-        result = _result()
-        result["fires"] = [{"signature": "mtx_do_lock", "installs": installs, "reports": installs,
-                            "from_installs": 2, "from_reports": 3, "ratio": None, "z": None,
-                            "source": "pings", "pings": dict(PING, **PING_STEP)}]
-        return result
+        return dict(_result(), fires=[dict(
+            signature="mtx_do_lock", installs=installs, reports=installs, from_installs=2,
+            from_reports=3, ratio=None, z=None, source="pings", pings=dict(PING, **PING_STEP))])
+
+    def _sweep(self, installs):
+        versionstep.scan.return_value = self._ping_result(installs)
+        return se._sweep_version_steps("Firefox", "release", self.cfg, 2)
 
     def test_a_ping_step_without_a_report_is_recorded(self):
-        with mock.patch.object(versionstep, "scan", return_value=self._ping_result(0)), \
-                mock.patch.object(versionstep, "sample_uuid", return_value=None):
-            self.assertEqual(se._sweep_version_steps("Firefox", "release", self.cfg, 2), 0)
+        versionstep.sample_uuid.return_value = None
+        self.assertEqual(self._sweep(0), 0)
         row, = self.created
-        self.assertEqual(row.statuses, ["done"])
         self.assertIn("no crash report of 157", row.payload["skipped"])
+        self.assertTrue(row.awaiting_report)
         self.assertEqual(row.payload["spike"]["source"], "pings")
 
+    def test_unknown_report_counts_are_not_recorded(self):
+        versionstep.sample_uuid.return_value = None
+        self.assertEqual(self._sweep(None), 0)
+        self.assertEqual(self.created, [])
+
+    def _wait_for_report(self):
+        models.SpikeEscalation.for_pair.return_value = _FakeEscalation(
+            id=7, payload={"awaiting_report": True})
+
+    def test_a_waiting_step_escalates_once_a_report_arrives(self):
+        self._wait_for_report()
+        self.assertEqual(self._sweep(0), 1)
+        self.escalate.assert_called_once()
+
+    def test_a_waiting_step_without_a_report_keeps_waiting(self):
+        self._wait_for_report()
+        versionstep.sample_uuid.return_value = None
+        self.assertEqual(self._sweep(0), 0)
+        self.assertEqual(self.created, [])
+
+    def test_a_waiting_step_yields_to_a_newer_sibling_escalation(self):
+        self._wait_for_report()
+        models.SpikeEscalation.latest_for_signature.return_value = _FakeEscalation(id=8)
+        self.assertEqual(self._sweep(0), 0)
+        self.escalate.assert_not_called()
+
+    def test_the_sweep_merges_the_ping_arm(self):
+        with mock.patch.object(versionstep, "with_pings",
+                               side_effect=lambda r, c: self._ping_result(5)) as merge:
+            self.assertEqual(se._sweep_version_steps("Firefox", "release", self.cfg, 2), 1)
+            se._sweep_version_steps("Firefox", "release", self.cfg, 2)
+        self.assertEqual(merge.call_count, 2)
+        versionstep.scan.assert_called_once()
+        self.assertEqual(self.escalate.call_args.args[6]["source"], "pings")
+
     def test_an_unread_sample_is_tried_again(self):
-        with mock.patch.object(versionstep, "scan", return_value=self._ping_result(5)), \
-                mock.patch.object(versionstep, "sample_uuid", return_value=None):
-            self.assertEqual(se._sweep_version_steps("Firefox", "release", self.cfg, 2), 0)
+        versionstep.sample_uuid.return_value = None
+        self.assertEqual(self._sweep(5), 0)
         self.assertEqual(self.created, [])
 
     def test_a_ping_step_with_a_report_is_escalated(self):
-        with mock.patch.object(versionstep, "scan", return_value=self._ping_result(5)):
-            self.assertEqual(se._sweep_version_steps("Firefox", "release", self.cfg, 2), 1)
+        self.assertEqual(self._sweep(5), 1)
         self.assertEqual(self.escalate.call_args.args[6]["source"], "pings")
 
     def test_ping_steps_leave_half_of_the_day_to_the_report_arms(self):
-        half = self.cfg["breaker_runs_per_day"] // 2
-        with mock.patch.object(versionstep, "scan", return_value=self._ping_result(5)), \
-                mock.patch.object(models.SpikeEscalation, "count_since", return_value=half):
-            self.assertEqual(se._sweep_version_steps("Firefox", "release", self.cfg, 2), 0)
+        models.SpikeEscalation.count_since.return_value = self.cfg["breaker_runs_per_day"] // 2
+        self.assertEqual(self._sweep(5), 0)
         self.escalate.assert_not_called()
         se._VERSION_SCANS.clear()
-        with mock.patch.object(models.SpikeEscalation, "count_since", return_value=half):
-            self.assertEqual(se._sweep_version_steps("Firefox", "release", self.cfg, 2), 1)
+        versionstep.scan.return_value = _result()
+        self.assertEqual(se._sweep_version_steps("Firefox", "release", self.cfg, 2), 1)

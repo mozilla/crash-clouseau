@@ -5026,14 +5026,21 @@ class SpikeEscalation(db.Model):
     @staticmethod
     def create(signature, product, channel, build_day, buildid=None, uuid=None,
                kind="build_day", payload=None, commit=True):
-        """Insert the pair's row, or return the one that exists. Never two for one pair: the
-        sweep runs every few minutes and the same spike stays visible for days."""
+        """Insert or reuse the pair's row. A build ID promotes an existing ping placeholder."""
         row = SpikeEscalation.for_pair(signature, product, channel, build_day)
-        if row is not None:
+        if row is None:
+            row = SpikeEscalation(signature, product, channel, build_day, buildid=buildid,
+                                  uuid=uuid, kind=kind, payload=payload)
+            if row.awaiting_report:
+                row.status = "done"
+            db.session.add(row)
+        elif not row.awaiting_report or not buildid:
             return row
-        row = SpikeEscalation(signature, product, channel, build_day, buildid=buildid,
-                              uuid=uuid, kind=kind, payload=payload)
-        db.session.add(row)
+        else:
+            row.buildid, row.uuid, row.kind = buildid, uuid, kind
+            row.payload = payload or {}
+            row.status = "pending"
+            row.created = datetime.now(timezone.utc)
         if commit:
             db.session.commit()
         return row
@@ -5056,6 +5063,11 @@ class SpikeEscalation(db.Model):
             .order_by(SpikeEscalation.created.desc())
             .first()
         )
+
+    @property
+    def awaiting_report(self):
+        """Whether the row is a placeholder awaiting a Socorro report."""
+        return (self.payload or {}).get("awaiting_report") is True
 
     @staticmethod
     def runs_for_culprit(node):
