@@ -5513,6 +5513,7 @@ class PingDaily(db.Model):
 
     dau=None means exposure is pending. Zero means the day had DAU rows
     but no DAU for the sampled channel and major.
+    dau_share is the sampled major's fraction of channel DAU.
     """
 
     __tablename__ = "pingdaily"
@@ -5522,13 +5523,14 @@ class PingDaily(db.Model):
     day = db.Column(db.Date, nullable=False)
     major = db.Column(db.Integer, nullable=True)
     dau = db.Column(db.Float, nullable=True)
+    dau_share = db.Column(db.Float, nullable=True)
     signatures = db.Column(pg.JSONB, nullable=False, default=dict)
 
     __table_args__ = (db.UniqueConstraint("channel", "day", name="pingdaily_row"),)
 
     @staticmethod
     def days(channel, start, end):
-        """Return rows by day on [start, end] with major, dau, signatures, or None on error."""
+        """Return rows by day on [start, end] with major, dau, dau_share, signatures, or None on error."""
         try:
             rows = (db.session.query(PingDaily)
                     .filter(PingDaily.channel == channel, PingDaily.day >= start,
@@ -5538,7 +5540,8 @@ class PingDaily(db.Model):
             logger.error("Cannot read the crash-ping days of %s", channel, exc_info=True)
             db.session.rollback()
             return None
-        return {r.day: {"major": r.major, "dau": r.dau, "signatures": r.signatures or {}}
+        return {r.day: {"major": r.major, "dau": r.dau, "dau_share": r.dau_share,
+                        "signatures": r.signatures or {}}
                 for r in rows}
 
     @staticmethod
@@ -5561,19 +5564,24 @@ class PingDaily(db.Model):
 
     @staticmethod
     def record_dau(dau, landed):
-        """Set DAU on rows of ``landed`` days still without it, from ``{(channel, day, major):
-        dau}``; 0 when the row's major has none. Return ``{(channel, day): dau}`` set, or
-        ``None`` on error."""
+        """Set DAU and its share on rows of ``landed`` days still without it, from
+        ``{(channel, day, major): dau}``; 0 when the row's major has none. Return
+        ``{(channel, day): (dau, share)}`` set, or ``None`` on error."""
         if not landed:
             return {}
+        totals = {}
+        for (channel, day, _major), value in dau.items():
+            totals[(channel, day)] = totals.get((channel, day), 0.0) + value
         try:
             rows = (db.session.query(PingDaily)
                     .filter(PingDaily.day.in_(sorted(landed)), PingDaily.dau.is_(None))
                     .all())
             out = {}
             for row in rows:
-                row.dau = out[(row.channel, row.day)] = dau.get(
-                    (row.channel, row.day, row.major), 0.0)
+                total = totals.get((row.channel, row.day))
+                row.dau = dau.get((row.channel, row.day, row.major), 0.0)
+                row.dau_share = row.dau / total if total else 0.0
+                out[(row.channel, row.day)] = (row.dau, row.dau_share)
             db.session.commit()
             return out
         except Exception:

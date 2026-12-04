@@ -486,6 +486,7 @@
             "recent_days": 3,
             "baseline_days": 14,
             "min_baseline_days": 4,
+            "min_dau_share": 0.5,
             "min_units": 3,
             "older_report_days": 150,
             "record_only_prefixes": ["OOM |"],

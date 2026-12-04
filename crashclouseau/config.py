@@ -1593,6 +1593,9 @@ def get_ping_rise():
 
     The large thresholds allow a historical report. Set older_report_days to
     keep that lookup within Socorro's retained history.
+
+    min_dau_share is the minimum fraction of channel DAU on the sampled
+    major for a day to count.
     """
     a = get_agent().get("ping_rise", {})
 
@@ -1607,6 +1610,7 @@ def get_ping_rise():
         "recent_days": int(a.get("recent_days", 3)),
         "baseline_days": int(a.get("baseline_days", 14)),
         "min_baseline_days": int(a.get("min_baseline_days", 4)),
+        "min_dau_share": float(a.get("min_dau_share", 0.5)),
         "min_units": int(a.get("min_units", 3)),
         "older_report_days": int(a.get("older_report_days", 150)),
         "record_only_prefixes": list(a.get("record_only_prefixes", ["OOM |"])),

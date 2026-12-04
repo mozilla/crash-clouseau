@@ -69,12 +69,27 @@ class _Store:
         out = {}
         for (channel, day), row in self.rows.items():
             if day in landed and row["dau"] is None:
-                row["dau"] = out[(channel, day)] = dau.get((channel, day, row["major"]), 0.0)
+                total = sum(v for k, v in dau.items() if k[:2] == (channel, day))
+                row["dau"] = dau.get((channel, day, row["major"]), 0.0)
+                row["dau_share"] = row["dau"] / total if total else 0.0
+                out[(channel, day)] = (row["dau"], row["dau_share"])
         return out
 
 
+STRAGGLERS = {}
+
+
 def _dau(days):
-    return {(c, d, _major(c, d)): 1000.0 for d in days if d <= LANDED for c in MAJORS}
+    """1000 users a day on the ingested major; ``STRAGGLERS`` days have 9000 on the next one."""
+    out = {}
+    for d in days:
+        if d > LANDED:
+            continue
+        for c in MAJORS:
+            out[(c, d, _major(c, d))] = 1000.0
+            if (c, d) in STRAGGLERS:
+                out[(c, d, _major(c, d) + 1)] = 9000.0
+    return out
 
 
 class TestScan(unittest.TestCase):
@@ -91,6 +106,7 @@ class TestScan(unittest.TestCase):
         self.dau = self.enterContext(mock.patch.object(crashpings, "daily_dau",
                                                        side_effect=_dau))
         self.enterContext(mock.patch.object(pingrise, "_MAX_DOWNLOADS", 100))
+        self.enterContext(mock.patch.dict(STRAGGLERS, clear=True))
         self.cfg = config.get_ping_rise()
 
     def test_the_window_ends_on_the_newest_day_with_dau(self):
@@ -143,6 +159,27 @@ class TestScan(unittest.TestCase):
         self.assertEqual(self.store.rows[("nightly", date(2026, 11, 20))]["dau"], 0.0)
         self.assertEqual(out["baseline_days"], 13)
 
+    def test_straggler_days_are_left_out(self):
+        STRAGGLERS.update({("nightly", date(2026, 11, 20)): True,
+                           ("nightly", date(2026, 11, 21)): True})
+        out = pingrise._scan("nightly", TODAY, self.cfg)
+        self.assertEqual(self.store.rows[("nightly", date(2026, 11, 20))]["dau_share"], 0.1)
+        self.assertEqual(out["baseline_days"], 12)
+        self.assertEqual(pingrise._scan("beta", TODAY, self.cfg)["baseline_days"], 14)
+
+    def test_recent_straggler_days_skip_the_scan(self):
+        STRAGGLERS.update({("nightly", date(2026, 12, 1)): True,
+                           ("nightly", LANDED): True})
+        # The window may end two days before the newest landed day, not three.
+        self.assertEqual(pingrise._scan("nightly", TODAY, self.cfg)["window_end"],
+                         date(2026, 11, 30))
+        pingrise._PAIRS.clear()
+        self.store.rows.clear()
+        STRAGGLERS[("nightly", date(2026, 11, 30))] = True
+        out = pingrise._scan("nightly", TODAY, self.cfg)
+        self.assertEqual(out["fires"], [])
+        self.assertIn("ingested nightly major has under 50% of its DAU", out["skipped"])
+
     def test_release_keeps_to_the_current_major(self):
         out = pingrise._scan("release", TODAY, self.cfg)
         self.assertEqual((out["baseline_start"], out["baseline_end"]),
@@ -153,8 +190,14 @@ class TestScan(unittest.TestCase):
         with mock.patch.object(pingrise, "_DAU_LAG_DAYS", 4), \
                 mock.patch(__name__ + ".MERGE", date(2026, 11, 28)):
             out = pingrise._scan("release", TODAY, self.cfg)
-        self.assertIn("fewer than 4 baseline days on 161", out["skipped"])
+        self.assertIn("fewer than 4 usable baseline days on 161", out["skipped"])
         self.assertEqual(out["fires"], [])
+
+    def test_the_baseline_minimum_counts_usable_days(self):
+        """Four calendar days of 161 before the window, but its rollout day is a straggler."""
+        STRAGGLERS[("release", MERGE)] = True
+        out = pingrise._scan("release", TODAY, self.cfg)
+        self.assertIn("fewer than 4 usable baseline days on 161", out["skipped"])
 
     def test_the_baseline_is_re_scored_one_cluster_per_client(self):
         """One client produces fourteen daily clusters and one period cluster."""
@@ -260,15 +303,16 @@ class TestPingDailyRows(unittest.TestCase):
             (self.CHANNEL, day + timedelta(days=1)): _day_row(163, None),
             (other, day): _day_row(162, None)}))
         done = models.PingDaily.record_dau(
-            {(self.CHANNEL, day, 163): 100.0, (self.CHANNEL, day, 162): 7.0}, {day})
-        self.assertEqual(done, {(self.CHANNEL, day): 100.0, (other, day): 0.0})
+            {(self.CHANNEL, day, 163): 100.0, (self.CHANNEL, day, 164): 300.0,
+             (other, day, 161): 7.0}, {day})
+        self.assertEqual(done, {(self.CHANNEL, day): (100.0, 0.25), (other, day): (0.0, 0.0)})
         # A new download keeps the DAU, and recorded DAU is not overwritten.
         self.assertTrue(models.PingDaily.record({
             (self.CHANNEL, day): _day_row(163, None, a=[3, 2, 6.0, 14.0])}))
         self.assertEqual(models.PingDaily.record_dau({(self.CHANNEL, day, 163): 5.0}, {day}), {})
         self.assertEqual(models.PingDaily.days(self.CHANNEL, day, day + timedelta(days=5)), {
-            day: _day_row(163, 100.0, a=[3, 2, 6.0, 14.0]),
-            day + timedelta(days=1): _day_row(163, None)})
+            day: dict(_day_row(163, 100.0, a=[3, 2, 6.0, 14.0]), dau_share=0.25),
+            day + timedelta(days=1): dict(_day_row(163, None), dau_share=None)})
         self.assertEqual(models.PingDaily.days(self.CHANNEL, day + timedelta(days=2),
                                                day + timedelta(days=5)), {})
 

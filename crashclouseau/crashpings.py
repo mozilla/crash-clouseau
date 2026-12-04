@@ -299,7 +299,7 @@ def daily_dau(days):
         return {}
     sql = """SELECT submission_date AS date, LOWER(channel) AS channel, app_version_major AS major,
   SUM(dau) AS dau
-FROM `moz-fx-data-shared-prod.firefox_desktop.active_users_aggregates`
+FROM `moz-fx-data-shared-prod.firefox_desktop.usage_reporting_active_users_aggregates`
 WHERE submission_date IN ({days})
   AND LOWER(channel) IN ('nightly', 'beta', 'release')
 GROUP BY 1, 2, 3""".format(days=", ".join("'{}'".format(d.isoformat()) for d in sorted(days)))

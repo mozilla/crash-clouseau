@@ -59,14 +59,19 @@ def _scan(channel, today, cfg):
     days = _days(channel, first, yesterday)
     if days is None:
         return None
-    ready = sorted(d for d, row in days.items() if row["dau"])
-    if not ready:
+    landed = [d for d, row in days.items() if row["dau"] is not None]
+    if not landed:
         return None
+    ready = sorted(d for d, row in days.items()
+                   if row["dau"] and (row.get("dau_share") or 0) >= cfg["min_dau_share"])
+    out = {"channel": channel, "fires": [], "complete": _complete(days, first, yesterday)}
+    if not ready or ready[-1] < max(landed) - timedelta(days=cfg["recent_days"] - 1):
+        return dict(out, skipped="the ingested {} major has under {:.0%} of its DAU on its "
+                    "recent days".format(channel, cfg["min_dau_share"]))
     end = ready[-1]
     start = end - timedelta(days=cfg["recent_days"] - 1)
     base_start = start - timedelta(days=cfg["baseline_days"])
-    out = {"channel": channel, "fires": [], "major": days[end]["major"],
-           "complete": _complete(days, first, yesterday)}
+    out["major"] = days[end]["major"]
     major = None
     if bars["same_major"]:
         major = out["major"]
@@ -75,14 +80,14 @@ def _scan(channel, today, cfg):
             first_day -= timedelta(days=1)
         base_start, start = max(base_start, first_day), max(start, first_day)
     base_end = start - timedelta(days=1)
-    if (base_end - base_start).days + 1 < cfg["min_baseline_days"]:
-        return dict(out, skipped="fewer than {} baseline days on {}".format(
-            cfg["min_baseline_days"], major or channel))
 
     def kept(lo, hi):
         return [d for d in ready if lo <= d <= hi and (major is None or days[d]["major"] == major)]
 
     base_days = kept(base_start, base_end)
+    if len(base_days) < cfg["min_baseline_days"]:
+        return dict(out, skipped="fewer than {} usable baseline days on {}".format(
+            cfg["min_baseline_days"], major or channel))
     recent = _recent(channel, {d: days[d] for d in kept(start, end)}, yesterday,
                      cfg["min_units"])
     before = crashpings.sum_days({d: days[d] for d in base_days}, cfg["min_units"])
@@ -142,9 +147,9 @@ def _days(channel, first, last):
         dau = crashpings.daily_dau(waiting)
         if dau is not None:
             done = models.PingDaily.record_dau(dau, {d for (_name, d, _major) in dau})
-            for (name, d), value in (done or {}).items():
+            for (name, d), (value, share) in (done or {}).items():
                 if name == channel and d in stored:
-                    stored[d]["dau"] = value
+                    stored[d].update(dau=value, dau_share=share)
     return stored if complete else None
 
 
