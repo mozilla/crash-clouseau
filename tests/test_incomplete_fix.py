@@ -270,6 +270,21 @@ class TestTheBugItWouldFile(unittest.TestCase):
         # product/component come from the bug whose fix did not hold: it is the same defect.
         self.assertEqual((p["product"], p["component"]), ("Core", "Audio/Video: Playback"))
 
+    def _assert_filing_pair(self, components, expected):
+        with mock.patch.object(rb, "_product_components", return_value=components) as lookup:
+            preview = self._preview({"verdict": {"decision": "abstain"}}, fix=self.FIX)
+        lookup.assert_called_once_with(self.FIX["product"])
+        self.assertEqual((preview["product"], preview["component"]), expected)
+
+    def test_the_fixed_bugs_active_component_is_reused(self):
+        self._assert_filing_pair({self.FIX["component"]}, (self.FIX["product"], self.FIX["component"]))
+
+    def test_an_inactive_product_leaves_the_filing_pair_unset(self):
+        self._assert_filing_pair(set(), (None, None))
+
+    def test_an_inactive_component_leaves_the_filing_pair_unset(self):
+        self._assert_filing_pair({"General"}, (None, None))
+
     def test_it_asks_the_person_who_wrote_the_fix(self):
         p = self._preview({"verdict": {"decision": "abstain"}}, fix=self.FIX)
         self.assertEqual(p["needinfo_email"], "tboiko@nvidia.com")

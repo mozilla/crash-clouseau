@@ -354,15 +354,29 @@ class TestComponent(unittest.TestCase):
                                   return_value=(None, None)):
             self.assertEqual(se.resolve_component(f, "sig", "Firefox")[:2], ("Core", "General"))
 
-    def test_a_closed_product_has_no_components(self):
-        for active, want in ((True, {"A"}), (False, set())):
-            product = {"name": "P", "is_active": active, "components": [
-                {"name": "A", "is_active": True}, {"name": "B", "is_active": False}]}
-            resp = mock.Mock(**{"json.return_value": {"products": [product]}})
-            with self.subTest(active=active), \
-                    mock.patch.dict(se._COMPONENTS_CACHE, clear=True), \
-                    mock.patch.object(se.net, "get", return_value=resp):
-                self.assertEqual(se._components_of("P"), want)
+    def _assert_product_components(self, active, expected):
+        product = {"name": "Example Product", "is_active": active, "components": [
+            {"name": "A", "is_active": True}, {"name": "B", "is_active": False}]}
+        response = mock.Mock(**{"json.return_value": {"products": [product]}})
+        with mock.patch.dict(se._COMPONENTS_CACHE, clear=True), \
+                mock.patch.object(se.net, "get", return_value=response) as get:
+            self.assertEqual(se._components_of("example PRODUCT"), expected)
+            self.assertEqual(se._components_of(product["name"]), expected)
+        get.assert_called_once()
+
+    def test_an_active_product_exposes_only_active_components(self):
+        self._assert_product_components(active=True, expected={"A"})
+
+    def test_an_inactive_product_exposes_no_components(self):
+        self._assert_product_components(active=False, expected=set())
+
+    def test_a_graveyard_is_skipped_without_a_product_lookup(self):
+        findings = SpikeFindings(summary="S", product="Example graveyard", component="A")
+        with mock.patch.object(se.net, "get") as get, \
+                mock.patch.object(se, "_component_from_signature_bugs", return_value=(None, None)):
+            self.assertEqual(se.resolve_component(findings, "sig", "Firefox"),
+                             ("Core", "General", "fallback"))
+        get.assert_not_called()
 
     def test_a_closed_signature_bug_component_is_not_reused(self):
         def bug(product, component):

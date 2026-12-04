@@ -3360,11 +3360,14 @@ def build_bug_preview(uuid_info, stack, dossier, related_bugs=None, other_app_bu
         if author_unaskable:
             person = {}
     else:
-        # No changeset: the FIXED bug is the authority on both. Its component is where this
-        # crash belongs (it is the same defect), and its assignee is the person who fixed it —
-        # the one human who already knows why the fix did not hold.
+        # Use the fixed bug's component if it still accepts filings, and ask its assignee.
         product = incomplete_fix.get("product") or uuid_info.get("product") or "Core"
         component = incomplete_fix.get("component") or "General"
+        names = _product_components(product)
+        if names is not None and component not in names:
+            logger.info("bug preview: fixed bug lives in %s :: %s, which no longer accepts bugs",
+                        product, component)
+            product = component = None
         person = _person_for_account(incomplete_fix.get("assigned_to"))
     # Version lives on the build row, not on the page's uuid_info; best-effort, and the
     # stats sentence simply omits it when unavailable.

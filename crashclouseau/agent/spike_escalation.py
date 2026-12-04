@@ -1656,12 +1656,19 @@ def _pushdate(node, channel):
 # Filing
 # --------------------------------------------------------------------------- #
 def _components_of(product, timeout=30):
-    """Return active component names, an empty set for closed products, or None if unknown."""
+    """Return active component names, an empty set for closed products, or None if unknown.
+
+    Treat Graveyard products as closed for filing, regardless of Bugzilla's active flag.
+    """
     if not product:
         return None
-    if product in _COMPONENTS_CACHE:
-        return _COMPONENTS_CACHE[product]
-    names = None
+    key = product.casefold()
+    if key.endswith("graveyard"):
+        return set()
+    names = _COMPONENTS_CACHE.get(key)
+    if names is not None:
+        return names
+
     try:
         base = re.sub(r"/bug/?$", "", bugzilla_apply._bz_rest())
         r = net.get("{}/product".format(base),
@@ -1669,17 +1676,16 @@ def _components_of(product, timeout=30):
                             "include_fields": "name,is_active,components.name,components.is_active"},
                     timeout=timeout)
         r.raise_for_status()
-        for p in (r.json().get("products") or []):
-            if (p.get("name") or "") == product:
-                names = {c.get("name") for c in (p.get("components") or [])
-                         if c.get("name") and c.get("is_active", True)
-                         and p.get("is_active", True)}
+        for entry in r.json().get("products") or ():
+            if (entry.get("name") or "").casefold() != key:
+                continue
+            components = entry.get("components") if entry.get("is_active", True) else None
+            names = {c["name"] for c in components or () if c.get("name") and c.get("is_active", True)}
+            _COMPONENTS_CACHE[key] = names
+            return names
     except Exception:  # noqa: BLE001
         logger.warning("spike: could not read the components of %r", product, exc_info=True)
-        names = None
-    if names is not None:
-        _COMPONENTS_CACHE[product] = names
-    return names
+    return None
 
 
 def _component_from_signature_bugs(signature, crash_product):
