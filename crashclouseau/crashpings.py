@@ -255,6 +255,74 @@ SELECT * FROM by_signature CROSS JOIN exposure""".format(
     return _cached(("major", channel, key_major, start, end, int(min_units)), compute)
 
 
+def daily_rates(channel, start, end):
+    """Return ``{day: {major, dau, signatures}}`` for each ingested day on ``[start, end]``.
+
+    Signatures map to ``[units, clients, est, var]`` with ``major_rates``'s clustering, one day
+    at a time. ``dau`` is ``None`` without DAU for the day's major. ``None`` on a failed read."""
+    if channel not in _CHANNELS or end < start:
+        return None
+    sql = """WITH {ctes},
+dau AS (
+  SELECT a.submission_date AS date, SUM(a.dau) AS n_dau
+  FROM `moz-fx-data-shared-prod.firefox_desktop.active_users_aggregates` AS a
+  JOIN (SELECT DISTINCT date, version FROM cfg) AS v
+    ON v.date = a.submission_date AND v.version = a.app_version_major
+  WHERE LOWER(a.channel) = '{channel}' AND a.submission_date BETWEEN '{start}' AND '{end}'
+  GROUP BY 1 HAVING SUM(a.dau) > 0),
+by_client AS (
+  SELECT signature, date, cid, COUNT(DISTINCT doc) AS n, SUM(w) AS w
+  FROM s GROUP BY signature, date, cid, CASE WHEN cid IS NULL THEN doc END),
+by_signature AS (
+  SELECT signature, date, SUM(n) AS units, COUNT(DISTINCT cid) AS clients,
+    SUM(w) AS est, SUM(w * w) AS var
+  FROM by_client GROUP BY 1, 2)
+SELECT signature, CAST(date AS STRING) AS date, units, clients, est, var,
+  NULL AS major, NULL AS n_dau
+FROM by_signature
+UNION ALL
+SELECT NULL, CAST(v.date AS STRING), NULL, NULL, NULL, NULL, v.version, dau.n_dau
+FROM (SELECT DISTINCT date, version FROM cfg) AS v LEFT JOIN dau USING (date)""".format(
+        ctes=_sample_ctes(channel, None, start, end), channel=channel,
+        start=start.isoformat(), end=end.isoformat())
+    rows = query(sql)
+    if rows is None:
+        return None
+    out = {}
+    for r in rows:
+        if r.get("signature") is None and r.get("major") is not None:
+            dau = r.get("n_dau")
+            out.setdefault(date.fromisoformat(str(r["date"])[:10]), {"signatures": {}}).update(
+                major=int(r["major"]), dau=float(dau) if dau else None)
+    for r in rows:
+        day = date.fromisoformat(str(r["date"])[:10])
+        if r.get("signature") and day in out:
+            out[day]["signatures"][r["signature"]] = [
+                int(r["units"] or 0), int(r["clients"] or 0), float(r["est"] or 0),
+                float(r["var"] or 0)]
+    return out
+
+
+def sum_days(days, min_units=3):
+    """Sum days with DAU for scoring, or return None if none qualify.
+
+    Client counts and variance use one cluster per client per day.
+    """
+    kept = sorted(d for d, row in days.items() if row.get("dau"))
+    if not kept:
+        return None
+    totals = {}
+    for d in kept:
+        for signature, values in days[d]["signatures"].items():
+            acc = totals.setdefault(signature, [0, 0, 0.0, 0.0])
+            for i, value in enumerate(values):
+                acc[i] += value
+    return {"days": len(kept), "first_day": kept[0].isoformat(),
+            "last_day": kept[-1].isoformat(), "dau_days": sum(days[d]["dau"] for d in kept),
+            "signatures": {s: {"units": u, "clients": c, "est": e, "var": v}
+                           for s, (u, c, e, v) in totals.items() if u >= min_units}}
+
+
 def score(before, now, z_min, ratio, min_clients, min_units, new_min_clients=None):
     """Find ping-rate increases that meet the scoring thresholds.
 

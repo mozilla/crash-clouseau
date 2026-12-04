@@ -269,6 +269,32 @@ class MajorRatesTest(unittest.TestCase):
         self.assertEqual(out["signatures"]["a"]["est"], 114)
 
 
+class DailyRatesTest(unittest.TestCase):
+    def test_rows_become_days(self):
+        rows = [
+            {"signature": "a", "date": "2026-12-01", "units": 3, "clients": 2, "est": 6.0,
+             "var": 14.0, "major": None, "n_dau": None},
+            {"signature": "a", "date": "2026-12-02", "units": 1, "clients": 1, "est": 2.0,
+             "var": 4.0, "major": None, "n_dau": None},
+            {"signature": None, "date": "2026-12-01", "units": None, "clients": None,
+             "est": None, "var": None, "major": 163, "n_dau": 1000},
+            {"signature": None, "date": "2026-12-02", "units": None, "clients": None,
+             "est": None, "var": None, "major": 163, "n_dau": None},
+        ]
+        with mock.patch.object(crashpings, "query", return_value=rows) as q:
+            out = crashpings.daily_rates("nightly", date(2026, 12, 1), date(2026, 12, 2))
+        self.assertIn("GROUP BY signature, date, cid", q.call_args.args[0])
+        self.assertEqual(out, {
+            date(2026, 12, 1): {"major": 163, "dau": 1000.0, "signatures": {"a": [3, 2, 6.0, 14.0]}},
+            date(2026, 12, 2): {"major": 163, "dau": None, "signatures": {"a": [1, 1, 2.0, 4.0]}},
+        })
+
+    def test_a_failed_read_is_none(self):
+        with mock.patch.object(crashpings, "query", return_value=None):
+            self.assertIsNone(crashpings.daily_rates("beta", date(2026, 12, 1),
+                                                     date(2026, 12, 2)))
+
+
 class SampleCtesTest(unittest.TestCase):
     def test_a_major_filters_the_strata(self):
         sql = crashpings._sample_ctes("nightly", 163, date(2026, 12, 1), date(2026, 12, 3))

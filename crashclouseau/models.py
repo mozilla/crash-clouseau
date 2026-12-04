@@ -4937,7 +4937,8 @@ def _prune_daily(model, days):
 
 
 _ADDED_TABLES = ("archetypes", "chandaily", "feedback", "hot_engine_audit", "impact",
-                 "onset_picks", "r8_protos", "r8_stacks", "reviewnote", "selection", "sigdaily",
+                 "onset_picks", "pingdaily", "r8_protos", "r8_stacks", "reviewnote", "selection",
+                 "sigdaily",
                  "spike_escalations", "sweepmarks")
 
 
@@ -5505,6 +5506,59 @@ class HotEngineAudit(db.Model):
                  "age_days": r.age_days, "holdout": bool(r.holdout), "verdict": r.verdict,
                  "created": r.created}
                 for r in db.session.query(HotEngineAudit).order_by(HotEngineAudit.created)]
+
+
+class PingDaily(db.Model):
+    """Store daily crash-ping totals by channel.
+
+    A row with dau=None contributes no exposure to a comparison.
+    """
+
+    __tablename__ = "pingdaily"
+
+    id = db.Column(db.Integer, primary_key=True, autoincrement=True)
+    channel = db.Column(db.String(16), nullable=False)
+    day = db.Column(db.Date, nullable=False)
+    major = db.Column(db.Integer, nullable=True)
+    dau = db.Column(db.Float, nullable=True)
+    signatures = db.Column(pg.JSONB, nullable=False, default=dict)
+
+    __table_args__ = (db.UniqueConstraint("channel", "day", name="pingdaily_row"),)
+
+    @staticmethod
+    def days(channel, start, end):
+        """Return rows by day on [start, end] with major, dau, signatures, or None on error."""
+        try:
+            rows = (db.session.query(PingDaily)
+                    .filter(PingDaily.channel == channel, PingDaily.day >= start,
+                            PingDaily.day <= end)
+                    .all())
+        except Exception:
+            logger.error("Cannot read the crash-ping days of %s", channel, exc_info=True)
+            db.session.rollback()
+            return None
+        return {r.day: {"major": r.major, "dau": r.dau, "signatures": r.signatures or {}}
+                for r in rows}
+
+    @staticmethod
+    def record(channel, days):
+        """Upsert ``{day: {major, dau, signatures}}``; return False on a database error."""
+        if not days:
+            return True
+        try:
+            for day, row in days.items():
+                stmt = pg.insert(PingDaily).values(
+                    channel=channel, day=day, major=row.get("major"), dau=row.get("dau"),
+                    signatures=row.get("signatures") or {})
+                db.session.execute(stmt.on_conflict_do_update(
+                    constraint="pingdaily_row",
+                    set_={k: getattr(stmt.excluded, k) for k in ("major", "dau", "signatures")}))
+            db.session.commit()
+            return True
+        except Exception:
+            logger.error("Cannot record the crash-ping days of %s", channel, exc_info=True)
+            db.session.rollback()
+            return False
 
 
 class OnsetPick(db.Model):

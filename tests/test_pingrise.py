@@ -14,7 +14,7 @@ from unittest import mock  # noqa: E402
 from tests.test_spike_escalation import _FakeEscalation  # noqa: E402
 
 from crashclouseau import (  # noqa: E402
-    config, crashpings, html, models, pingrise, spike_report, spikes,
+    config, crashpings, db, html, models, pingrise, spike_report, spikes,
 )
 from crashclouseau.agent import spike_agent, spike_escalation as se  # noqa: E402
 
@@ -46,21 +46,23 @@ class TestScan(unittest.TestCase):
         self.cfg = config.get_ping_rise()
         self.majors = self.enterContext(mock.patch.object(crashpings, "ingested_majors"))
         self.rates = self.enterContext(mock.patch.object(crashpings, "major_rates"))
+        self.baseline = self.enterContext(mock.patch.object(pingrise, "_baseline"))
         self.score = self.enterContext(mock.patch.object(crashpings, "score",
                                                          return_value=[dict(FIRE)]))
 
     def _full(self):
-        self.rates.side_effect = [_rates("2026-12-01", "2026-12-03", 3),
-                                  _rates("2026-11-17", "2026-11-30", 14)]
+        self.rates.side_effect = [_rates("2026-12-01", "2026-12-03", 3)]
+        self.baseline.side_effect = [_rates("2026-11-17", "2026-11-30", 14)]
 
     def test_nightly_spans_its_majors(self):
         self.majors.return_value = _majors((162, date(2026, 11, 12), date(2026, 11, 25)),
                                            (163, date(2026, 11, 26), date(2026, 12, 3)))
         self._full()
         out = pingrise.scan("nightly", TODAY, self.cfg)
-        (recent, before) = [c.args for c in self.rates.call_args_list]
-        self.assertEqual(recent, ("nightly", None, date(2026, 12, 1), date(2026, 12, 3), 3))
-        self.assertEqual(before, ("nightly", None, date(2026, 11, 17), date(2026, 11, 30), 3))
+        self.assertEqual(self.rates.call_args.args,
+                         ("nightly", None, date(2026, 12, 1), date(2026, 12, 3), 3))
+        self.assertEqual(self.baseline.call_args.args,
+                         ("nightly", None, date(2026, 11, 17), date(2026, 11, 30), 3))
         self.assertEqual(self.score.call_args.args[2:],
                          (5.0, 2.0, 10, 3))
         self.assertEqual(self.score.call_args.kwargs, {"new_min_clients": 20})
@@ -72,10 +74,10 @@ class TestScan(unittest.TestCase):
     def test_release_keeps_to_the_current_major(self):
         self.majors.return_value = _majors((160, date(2026, 11, 12), date(2026, 11, 25)),
                                            (161, date(2026, 11, 26), date(2026, 12, 3)))
-        self.rates.side_effect = [_rates("2026-12-01", "2026-12-03", 3),
-                                  _rates("2026-11-26", "2026-11-30", 5)]
+        self.rates.return_value = _rates("2026-12-01", "2026-12-03", 3)
+        self.baseline.return_value = _rates("2026-11-26", "2026-11-30", 5)
         out = pingrise.scan("release", TODAY, self.cfg)
-        self.assertEqual(self.rates.call_args_list[1].args,
+        self.assertEqual(self.baseline.call_args.args,
                          ("release", 161, date(2026, 11, 26), date(2026, 11, 30), 3))
         self.assertEqual(out["majors"], [161])
         self.assertTrue(out["fires"][0]["large"])
@@ -89,24 +91,24 @@ class TestScan(unittest.TestCase):
 
     def test_a_missing_yesterday_is_read_again_an_hour_later(self):
         self.majors.return_value = _majors((163, date(2026, 11, 1), date(2026, 12, 3)))
-        self.rates.side_effect = [_rates("2026-12-01", "2026-12-02", 2),
-                                  _rates("2026-11-17", "2026-11-30", 14)]
+        self.rates.side_effect = [_rates("2026-12-01", "2026-12-02", 2)]
+        self.baseline.return_value = _rates("2026-11-17", "2026-11-30", 14)
         clock = self.enterContext(mock.patch.object(pingrise.time, "monotonic",
                                                     return_value=1000.0))
         first = pingrise.scan("nightly", TODAY, self.cfg)
         self.assertIs(pingrise.scan("nightly", TODAY, self.cfg), first)
-        self._full()
+        self.rates.side_effect = [_rates("2026-12-01", "2026-12-03", 3)]
         clock.return_value = 1000.0 + pingrise._RETRY_S
         second = pingrise.scan("nightly", TODAY, self.cfg)
         self.assertEqual(second["window_end"], date(2026, 12, 3))
         clock.return_value = 1e9
         self.assertIs(pingrise.scan("nightly", TODAY, self.cfg), second)
-        self.assertEqual(self.rates.call_count, 4)
+        self.assertEqual(self.rates.call_count, 2)
 
     def test_a_failed_read_keeps_the_last_good_scan(self):
         self.majors.return_value = _majors((163, date(2026, 11, 1), date(2026, 12, 3)))
-        self.rates.side_effect = [_rates("2026-12-01", "2026-12-02", 2),
-                                  _rates("2026-11-17", "2026-11-30", 14), None, None]
+        self.rates.side_effect = [_rates("2026-12-01", "2026-12-02", 2), None]
+        self.baseline.return_value = _rates("2026-11-17", "2026-11-30", 14)
         clock = self.enterContext(mock.patch.object(pingrise.time, "monotonic",
                                                     return_value=1000.0))
         first = pingrise.scan("nightly", TODAY, self.cfg)
@@ -116,6 +118,108 @@ class TestScan(unittest.TestCase):
     def test_no_ingest_is_none(self):
         self.majors.return_value = None
         self.assertIsNone(pingrise.scan("beta", TODAY, self.cfg))
+
+
+def _day_row(major, dau, **signatures):
+    return {"major": major, "dau": dau, "signatures": signatures}
+
+
+class TestBaseline(unittest.TestCase):
+    START, END = date(2026, 11, 17), date(2026, 11, 20)
+
+    def setUp(self):
+        self.stored = {date(2026, 11, 17): _day_row(162, 100.0, a=[2, 1, 4.0, 16.0]),
+                       date(2026, 11, 18): _day_row(162, 100.0, a=[1, 1, 2.0, 4.0])}
+        self.days = self.enterContext(mock.patch.object(
+            models.PingDaily, "days", side_effect=lambda *a: dict(self.stored)))
+        self.record = self.enterContext(mock.patch.object(models.PingDaily, "record"))
+        self.fetch = self.enterContext(mock.patch.object(crashpings, "daily_rates", return_value={
+            date(2026, 11, 19): _day_row(163, 200.0, a=[3, 2, 6.0, 12.0], b=[3, 3, 3.0, 3.0]),
+            date(2026, 11, 20): _day_row(163, 200.0, b=[1, 1, 1.0, 1.0])}))
+
+    def test_only_the_missing_days_are_read_and_stored(self):
+        out = pingrise._baseline("nightly", None, self.START, self.END, 3)
+        self.fetch.assert_called_once_with("nightly", date(2026, 11, 19), date(2026, 11, 20))
+        channel, fresh = self.record.call_args.args
+        self.assertEqual((channel, sorted(fresh)),
+                         ("nightly", [date(2026, 11, 19), date(2026, 11, 20)]))
+        self.assertEqual(out, {"days": 4, "first_day": "2026-11-17", "last_day": "2026-11-20",
+                               "dau_days": 600.0, "signatures": {
+                                   "a": {"units": 6, "clients": 4, "est": 12.0, "var": 32.0},
+                                   "b": {"units": 4, "clients": 4, "est": 4.0, "var": 4.0}}})
+
+    def test_a_stored_span_reads_nothing(self):
+        self.stored.update(self.fetch.return_value)
+        pingrise._baseline("nightly", None, self.START, self.END, 3)
+        self.fetch.assert_not_called()
+
+    def test_same_major_keeps_its_days(self):
+        out = pingrise._baseline("release", 163, self.START, self.END, 1)
+        self.assertEqual((out["days"], out["dau_days"]), (2, 400.0))
+
+    def test_a_recent_day_without_dau_is_not_stored(self):
+        self.fetch.return_value = {date(2026, 11, 19): _day_row(163, None),
+                                   date(2026, 11, 20): _day_row(163, 200.0)}
+        with mock.patch.object(pingrise, "date", wraps=date) as today:
+            today.today.return_value = date(2026, 11, 24)
+            pingrise._baseline("nightly", None, self.START, self.END, 3)
+            self.assertEqual(sorted(self.record.call_args.args[1]), [date(2026, 11, 20)])
+            today.today.return_value = date(2026, 11, 26)
+            pingrise._baseline("nightly", None, self.START, self.END, 3)
+            self.assertEqual(sorted(self.record.call_args.args[1]),
+                             [date(2026, 11, 19), date(2026, 11, 20)])
+
+    def test_failed_reads_are_none(self):
+        self.fetch.return_value = None
+        self.assertIsNone(pingrise._baseline("nightly", None, self.START, self.END, 3))
+        self.days.side_effect = None
+        self.days.return_value = None
+        self.assertIsNone(pingrise._baseline("nightly", None, self.START, self.END, 3))
+
+
+def _is_postgres():
+    try:
+        return db.engine.dialect.name == "postgresql"
+    except Exception:
+        return False
+
+
+@unittest.skipUnless(_is_postgres(), "the upsert needs a disposable Postgres")
+class TestPingDailyRows(unittest.TestCase):
+    CHANNEL = "test-pings"
+
+    def setUp(self):
+        models.create()
+        self._clean()
+        self.addCleanup(self._clean)
+
+    def _clean(self):
+        db.session.rollback()
+        db.session.query(models.PingDaily).filter(
+            models.PingDaily.channel == self.CHANNEL).delete(synchronize_session=False)
+        db.session.commit()
+
+    def test_days_round_trip_and_upsert(self):
+        day = date(2026, 11, 20)
+        self.assertTrue(models.PingDaily.record(self.CHANNEL, {
+            day: _day_row(163, None, a=[1, 1, 2.0, 4.0]),
+            day + timedelta(days=1): _day_row(163, 9.0)}))
+        self.assertTrue(models.PingDaily.record(self.CHANNEL, {
+            day: _day_row(163, 100.0, a=[3, 2, 6.0, 14.0])}))
+        self.assertEqual(models.PingDaily.days(self.CHANNEL, day, day + timedelta(days=5)), {
+            day: _day_row(163, 100.0, a=[3, 2, 6.0, 14.0]),
+            day + timedelta(days=1): _day_row(163, 9.0)})
+        self.assertEqual(models.PingDaily.days(self.CHANNEL, day + timedelta(days=2),
+                                               day + timedelta(days=5)), {})
+
+
+class TestSumDays(unittest.TestCase):
+    def test_days_without_dau_are_left_out(self):
+        out = crashpings.sum_days({date(2026, 11, 1): _day_row(1, None, a=[9, 9, 9.0, 9.0]),
+                                   date(2026, 11, 2): _day_row(1, 50.0, a=[3, 1, 3.0, 9.0])})
+        self.assertEqual((out["days"], out["dau_days"], out["signatures"]["a"]["units"]),
+                         (1, 50.0, 3))
+        self.assertIsNone(crashpings.sum_days({date(2026, 11, 1): _day_row(1, None)}))
 
 
 class TestLarge(unittest.TestCase):

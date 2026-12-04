@@ -5,12 +5,15 @@
 """Compare adjacent windows of crash pings per daily active user.
 
 On same_major channels, both windows use the latest sampled major.
+
+The baseline uses stored daily totals. The recent window clusters
+pings by client across days.
 """
 
 import time
 from datetime import date, timedelta
 
-from . import crashpings, spikes, utils
+from . import crashpings, models, spikes, utils
 from .logger import logger
 
 _RETRY_S = 3600
@@ -58,7 +61,7 @@ def _scan(channel, today, cfg):
         return dict(out, skipped="fewer than {} baseline days on {}".format(
             cfg["min_baseline_days"], major or channel))
     recent = crashpings.major_rates(channel, major, start, end, cfg["min_units"])
-    before = crashpings.major_rates(channel, major, base_start, base_end, cfg["min_units"])
+    before = _baseline(channel, major, base_start, base_end, cfg["min_units"])
     if recent is None or before is None:
         return None
     fires = crashpings.score(before, recent, bars["z_min"], bars["ratio"], bars["min_clients"],
@@ -74,6 +77,29 @@ def _scan(channel, today, cfg):
         days=recent["days"], baseline_start=_day(before["first_day"]) or base_start,
         baseline_end=_day(before["last_day"]) or base_end, baseline_days=before["days"],
         bars=dict(bars), large_bars=dict(large or {}))
+
+
+def _baseline(channel, major, start, end, min_units):
+    """Sum the stored days on ``[start, end]`` after reading the missing span in one query.
+
+    Keep only ``major``'s days when given. ``None`` when a read fails or no day has DAU."""
+    stored = models.PingDaily.days(channel, start, end)
+    if stored is None:
+        return None
+    wanted = [start + timedelta(days=i) for i in range((end - start).days + 1)]
+    missing = [d for d in wanted if d not in stored]
+    if missing:
+        fetched = crashpings.daily_rates(channel, missing[0], missing[-1])
+        if fetched is None:
+            return None
+        fresh = {d: row for d, row in fetched.items() if d in missing}
+        # Retry recent days without DAU before caching them as missing.
+        models.PingDaily.record(channel, {d: row for d, row in fresh.items()
+                                          if row.get("dau") or (date.today() - d).days >= 7})
+        stored.update(fresh)
+    days = {d: row for d, row in stored.items()
+            if start <= d <= end and (major is None or row.get("major") == major)}
+    return crashpings.sum_days(days, min_units)
 
 
 def _day(value):
