@@ -12,6 +12,7 @@ parsing, the validation of what it says, the filer's branches, and the bug text.
 SDK process, no Postgres. The predicate and the table are in tests/test_spikes.py.
 """
 import asyncio
+import contextlib
 import os
 import unittest
 from datetime import date, datetime, timedelta, timezone
@@ -1524,6 +1525,7 @@ class TestRepeatComments(_FilerBase):
 class _FakeEscalation:
     def __init__(self, **kw):
         self.payload = {}
+        self.uuid = None
         self.__dict__.update(kw)
         self.statuses = []
 
@@ -1568,6 +1570,98 @@ class TestEscalationRows(unittest.TestCase):
         self.assertIn("@>", str(predicate))
         self.assertIn({"awaiting_report": True}, predicate.params.values())
         query.filter.return_value.order_by.return_value.first.assert_called_once_with()
+
+
+_ATTACHMENT = "https://bug1.bmoattachments.org/attachment.cgi?id=2"
+
+
+class TestTheRepresentative(unittest.TestCase):
+    def setUp(self):
+        from tests import REAL_REPLAYS_TEST_CASE
+
+        self.enterContext(mock.patch.object(se, "replays_test_case", REAL_REPLAYS_TEST_CASE))
+        self.reports = self.enterContext(mock.patch.object(se, "reports_for", return_value=[]))
+        self.enterContext(mock.patch.object(se, "_has_frames", return_value=True))
+        self.pages = {"u-test": _ATTACHMENT, "u-real": "https://example.com/"}
+        self.read = self.enterContext(mock.patch(
+            "crashclouseau.inspector.get_crash_data", side_effect=self._read_report))
+
+    def _read_report(self, uuid, download=True):
+        return {"url": self.pages[uuid]}
+
+    def _choose(self, fallback=None):
+        runs = [{"uuid": "u-test", "status": "done"}]
+        return se.representative_uuid(["s"], "b", "nightly", "Firefox", runs, fallback)
+
+    def test_prefers_an_ingested_report_without_a_replay(self):
+        self.reports.return_value = [("u-real", None), ("u-test", None)]
+        self.assertEqual(self._choose(fallback="u-sample"), "u-real")
+        self.assertEqual(self.read.call_args_list, [
+            mock.call("u-test", download=False), mock.call("u-real", download=False),
+        ])
+
+    def test_uses_a_socorro_sample_when_no_stored_report_qualifies(self):
+        self.assertEqual(self._choose(fallback="u-real"), "u-real")
+
+    def test_does_not_read_a_replay_twice_when_it_is_also_the_fallback(self):
+        self.reports.return_value = [("u-test", None)]
+        self.assertIsNone(self._choose(fallback="u-test"))
+        self.read.assert_called_once_with("u-test", download=False)
+
+    def test_an_unreadable_report_is_still_eligible(self):
+        self.read.side_effect = RuntimeError
+        self.assertEqual(self._choose(fallback="u-real"), "u-real")
+
+
+class TestReplayDecline(unittest.TestCase):
+    def setUp(self):
+        self.row = _FakeEscalation(id=5, uuid="u-test", signature="S", status="pending", attempts=0)
+        self.enterContext(mock.patch.object(models.SpikeEscalation, "get", return_value=self.row))
+        self.brief = self.enterContext(mock.patch.object(
+            se, "build_spike_brief", return_value={"raw_crash": {"url": _ATTACHMENT}}))
+        self.read = self.enterContext(mock.patch.object(se, "replays_test_case", return_value=False))
+        self.agent = self.enterContext(mock.patch("crashclouseau.agent.spike_agent.run_spike_agent"))
+        self.file = self.enterContext(mock.patch.object(se, "file_spike_bug"))
+
+    def assert_declined(self):
+        self.assertEqual(self.row.status, "done")
+        self.assertEqual(self.row.payload["filing"], {"filed": False, "skipped": se._TEST_CASE_SKIP})
+        self.agent.assert_not_called()
+        self.file.assert_not_called()
+
+    def test_worker_uses_the_brief_without_reading_the_report_again(self):
+        se.run_spike_escalation(self.row.id)
+        self.assert_declined()
+        self.read.assert_not_called()
+
+    def test_worker_retries_a_missing_report(self):
+        self.brief.return_value = {"raw_crash": None}
+        self.read.return_value = True
+        se.run_spike_escalation(self.row.id)
+        self.assert_declined()
+        self.read.assert_called_once_with(self.row.uuid)
+
+    def test_a_decline_keeps_a_filed_bug(self):
+        filed = {"filed": True, "bug": 2100001, "mode": "new_bug"}
+        self.row.status = "error"
+        self.row.payload["filing"] = dict(filed)
+        se.run_spike_escalation(self.row.id)
+        self.assertEqual(self.row.status, "done")
+        self.assertEqual(self.row.payload["filing"], filed)
+        self.file.assert_not_called()
+
+    def test_a_filing_retry_with_a_replayed_report_is_dropped(self):
+        self.row.status = "done"
+        self.row.payload["filing"] = {"filed": False, "retry": True}
+        query = mock.Mock()
+        query.filter.return_value.all.return_value = [self.row]
+        with mock.patch.object(se.db.session, "query", return_value=query), \
+                mock.patch.object(se, "_filing_retry_due", return_value=True), \
+                mock.patch.object(se.bugzilla_apply, "filing_lock",
+                                  return_value=contextlib.nullcontext(True)):
+            self.assertEqual(se._retry_filings({"lookback_days": 3}), 0)
+        self.assert_declined()
+        self.read.assert_not_called()
 
 
 class TestTheSweep(unittest.TestCase):

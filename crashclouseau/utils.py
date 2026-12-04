@@ -858,3 +858,23 @@ def system_dll_picture(raw):
         out.append("ntdll.dll build {} does not match the reported OS build {}".format(
             loaded, reported))
     return "; ".join(out)
+
+
+# A page served from a Bugzilla attachment is a known bug's test case being replayed (by a
+# fuzzer such as site-scout, or a developer), not a user crash: bug 2101210 was filed from
+# another bug's test case. The URL is protected crash data; callers keep none of it.
+_ATTACHMENT_HOST = re.compile(r"(?:bug\d+\.)?bmoattachments\.org", re.IGNORECASE)
+
+
+def is_test_case_page(url):
+    """Whether the crash page ``url`` is a Bugzilla attachment."""
+    from urllib.parse import urlsplit
+
+    try:
+        parts = urlsplit(str(url or "").strip())
+        host = (parts.hostname or "").lower()
+    except ValueError:
+        return False
+    if _ATTACHMENT_HOST.fullmatch(host):
+        return True
+    return host == "bugzilla.mozilla.org" and parts.path.rstrip("/").endswith("/attachment.cgi")

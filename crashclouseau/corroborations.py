@@ -288,6 +288,10 @@ REGISTRY = {
     "repeat_cooldown_suppressed": (
         "suppression", ("policy:_INSTANCE_SUPPRESSED",),
         "Pre-run cooldown decision; excluded from cluster dedup so later crashes can reopen triage."),
+    "test_case_suppressed": (
+        "suppression", ("policy:_INSTANCE_SUPPRESSED",),
+        "Pre-run decision: the crashing page is a Bugzilla attachment (a replayed test case). "
+        "Instance-scoped: the signature's other reports are still triaged."),
     "repeat_cooldown_runs": (
         "diagnostic", (),
         "`{runs, kinds, version}` records the prior runs used by the cooldown."),

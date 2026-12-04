@@ -41,6 +41,10 @@ mock.patch.object(spike_escalation, "_culprit_backout", return_value=None).start
 REAL_VERSION_SCAN = spike_escalation._version_scan
 mock.patch.object(spike_escalation, "_version_scan", return_value=None).start()
 
+# Read no report page from Socorro unless a test restores it.
+REAL_REPLAYS_TEST_CASE = spike_escalation.replays_test_case
+mock.patch.object(spike_escalation, "replays_test_case", return_value=False).start()
+
 # Disable spike population tables unless a test restores them.
 REAL_POPULATION_TABLE = spike_escalation._population_table
 mock.patch.object(spike_escalation, "_population_table", return_value=None).start()

@@ -411,7 +411,6 @@ class TestTheSweep(unittest.TestCase):
             mock.patch.object(models.SpikeEscalation, "count_since", return_value=0),
             mock.patch.object(models.SpikeEscalation, "create", side_effect=create),
             mock.patch.object(se, "classic_runs", return_value=[]),
-            mock.patch.object(se, "representative_uuid", return_value=None),
         ]
         for patch in patches:
             self.enterContext(patch)
@@ -426,7 +425,7 @@ class TestTheSweep(unittest.TestCase):
                          (SIG, "Firefox", "release", date(2026, 9, 29), "20260928155810"))
         self.assertEqual((spike["kind"], spike["major"], spike["ratio"]),
                          ("version_step", 157, 1.57))
-        self.assertEqual(kw["uuid"], "u-socorro")
+        self.assertEqual(kw["fallback_uuid"], "u-socorro")
         self.assertIn("Firefox 157, in its first 7 days", args[7]["spike_sentence"])
 
     def test_the_carrying_version_is_sampled(self):
@@ -436,11 +435,6 @@ class TestTheSweep(unittest.TestCase):
             se._sweep_version_steps("Firefox", "release", self.cfg, 2)
         self.assertEqual(versionstep.sample_uuid.call_args.args[5], "157.0.1")
         self.assertEqual(self.escalate.call_args.args[6]["version"], "157.0.1")
-
-    def test_an_ingested_report_is_preferred(self):
-        with mock.patch.object(se, "representative_uuid", return_value="u-db"):
-            se._sweep_version_steps("Firefox", "release", self.cfg, 2)
-        self.assertEqual(self.escalate.call_args.kwargs["uuid"], "u-db")
 
     def test_the_scan_is_read_once_a_day(self):
         se._sweep_version_steps("Firefox", "release", self.cfg, 2)

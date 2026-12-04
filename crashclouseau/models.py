@@ -74,7 +74,7 @@ DOSSIER_SCHEMA_VERSION = 1
 # Keep cooldown and hot-engine clusters open so later crashes can recheck the rate.
 _INSTANCE_SUPPRESSED = (
     "bad_machine_suppressed", "possible_bit_flip_suppressed", "broken_cpu_suppressed",
-    "repeat_cooldown_suppressed", "hot_engine_suppressed",
+    "repeat_cooldown_suppressed", "hot_engine_suppressed", "test_case_suppressed",
 )
 
 # ``abstain_reason`` prefixes meaning CLOUSEAU broke — the agent's handoff had no readable

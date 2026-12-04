@@ -1867,6 +1867,56 @@ class TestRunEvidenceAgent(unittest.TestCase):
                                    return_value=dict(self._BIT_FLIP_CFG, enabled=False)):
                 self.assertIsNone(orch._hardware_decided_before_run(self._HARDWARE_SEED))
 
+    _TEST_CASE_SEED = dict(_SEED, raw_crash={
+        "url": "https://bug12345.bmoattachments.org/attachment.cgi?id=1"})
+
+    def test_bugzilla_attachment_urls_are_test_cases(self):
+        is_test_case = orch.utils.is_test_case_page
+        self.assertTrue(is_test_case("https://BUG12.BMOATTACHMENTS.ORG/attachment.cgi?id=1"))
+        self.assertTrue(is_test_case("https://bmoattachments.org/attachment.cgi?id=1"))
+        self.assertTrue(is_test_case("https://bugzilla.mozilla.org/attachment.cgi?id=1"))
+
+    def test_other_urls_are_not_test_cases(self):
+        is_test_case = orch.utils.is_test_case_page
+        self.assertFalse(is_test_case("https://bugzilla.mozilla.org/show_bug.cgi?id=1"))
+        self.assertFalse(is_test_case("https://example.com/bug1.bmoattachments.org"))
+        self.assertFalse(is_test_case("https://bug1.bmoattachments.org.example.com/"))
+        self.assertFalse(is_test_case("http://[::1"))
+        self.assertFalse(is_test_case(None))
+        self.assertFalse(is_test_case(""))
+
+    def test_a_replayed_test_case_is_decided_without_a_run_or_a_filing(self):
+        from crashclouseau import bugzilla_apply
+
+        decided = orch._test_case_decided_before_run(self._TEST_CASE_SEED)
+        self.assertEqual(decided.total_cost_usd, 0.0)
+        dossier = decided.dossier.model_dump(mode="json")
+        self.assertIn("a Bugzilla attachment", dossier["verdict"]["abstain_reason"])
+        # Protected data: neither the URL nor the bug it names is published.
+        self.assertNotIn("bmoattachments", str(dossier))
+        self.assertNotIn("12345", str(dossier))
+        self.assertIn("test_case_suppressed", orch.models._INSTANCE_SUPPRESSED)
+        # The incomplete-fix arm ignores the verdict; the suppression stops it.
+        self.assertEqual(bugzilla_apply._suppressions(dossier), ["test_case_suppressed"])
+        self.assertIsNone(orch._test_case_decided_before_run(_SEED))
+        self.assertIsNone(orch._test_case_decided_before_run(dict(_SEED, raw_crash=None)))
+
+    def test_the_test_case_gate_runs_first(self):
+        pD, pV, pC, _pS, pSc, MDoss, _MVerd = self._patches()
+        MDoss.get_reap_attempts.return_value = None
+        triage_run = mock.AsyncMock(return_value=_lead_result())
+        with pD, pV, pC, pSc, \
+             mock.patch.object(orch, "build_seed", return_value=dict(self._TEST_CASE_SEED)), \
+             mock.patch.object(orch, "_hardware_decided_before_run") as hardware, \
+             mock.patch.object(orch, "_autofile") as autofile, \
+             mock.patch("crashclouseau.agent.triage.run_crash_triage", triage_run):
+            orch.run_evidence_agent("u-1")
+        triage_run.assert_not_called()
+        hardware.assert_not_called()
+        payload = self._done_upsert(MDoss).kwargs["payload"]
+        self.assertEqual(payload["decided_before_run"], "test_case_gate")
+        autofile.assert_called_once()
+
     # Repeat-run cooldown.
 
     _COOLDOWN_SEED = dict(_SEED, product="Firefox", buildid="20261005090000", version="159.0a1")
@@ -2201,9 +2251,11 @@ class TestRunEvidenceAgent(unittest.TestCase):
         MDoss.claim_running.return_value = True  # claimable (reset to pending)
         with pD, pV, pC, pS, pSc, \
              mock.patch.object(orch, "_proto_already_triaged", return_value=True), \
+             mock.patch.object(orch, "_test_case_decided_before_run") as gate, \
              mock.patch("crashclouseau.agent.triage.run_crash_triage",
                         _triage_returning(_strong_result())):
             orch.run_evidence_agent("u-1", force=True)
+        gate.assert_not_called()
         MDoss.claim_running.assert_called_once()  # went through the guard
         self.assertIsNotNone(self._done_upsert(MDoss))
         MVerd.set.assert_called_once()

@@ -150,6 +150,25 @@ def _decline_symbol_gap(row):
     return True
 
 
+_TEST_CASE_SKIP = "the report's page is a Bugzilla attachment: a replayed test case"
+
+
+def _decline_test_case(row, brief):
+    """Settle a replay without replacing a successful filing."""
+    raw = brief.get("raw_crash")
+    # A missing report can be a transient read failure. Reuse it whenever it was read.
+    replay = (utils.is_test_case_page(raw.get("url")) if raw
+              else row.uuid and replays_test_case(row.uuid))
+    if not replay:
+        return False
+    if not ((row.payload or {}).get("filing") or {}).get("filed"):
+        row.merge_payload({"filing": {"filed": False, "skipped": _TEST_CASE_SKIP}},
+                          commit=False)
+    row.set_status("done")
+    logger.info("spike: escalation %s is built on a replayed test case; not running", row.id)
+    return True
+
+
 def _filing_held(product):
     """Skip and log products with held filing or no explicit autofile decision."""
     if config.autofile_product_held(product):
@@ -328,7 +347,7 @@ def _triage_filed(signature, product, channel, day, picked, spike, payload, runs
 
 
 def _escalate(signature, siblings, product, channel, day, picked, spike, payload, runs, cfg,
-              budget, uuid=None):
+              budget, fallback_uuid=None):
     """Apply pre-spend checks and return whether an investigation was enqueued."""
     fixed = _fixed_before_spending(signature, siblings, product, picked)
     if fixed is not None:
@@ -354,12 +373,12 @@ def _escalate(signature, siblings, product, channel, day, picked, spike, payload
         logger.info("spike: %s on %s is a real spike but %s; not investigated", signature,
                     day, reason)
         return False
-    if uuid is None:
-        uuid = representative_uuid(siblings, picked, channel, product, runs)
+    uuid = representative_uuid(siblings, picked, channel, product, runs, fallback_uuid)
     if uuid is None:
         row = models.SpikeEscalation.create(
             signature, product, channel, day, buildid=picked, kind=spike["kind"],
-            payload=dict(payload, skipped="no ingested report with a stack on the build"))
+            payload=dict(payload, skipped="no ingested report with a stack on the build "
+                         "(replayed test cases excluded)"))
         row.set_status("done")
         logger.warning("spike: %s on %s is a real spike but no report with a stack was "
                        "ingested for build %s", signature, day, picked)
@@ -763,9 +782,8 @@ def _sweep_version_steps(product, channel, cfg, room):
                 continue
             if _triage_filed(signature, product, channel, day, picked, spike, payload, runs):
                 continue
-            uuid = representative_uuid(siblings, picked, channel, product, runs) or uuid
             if _escalate(signature, siblings, product, channel, day, picked, spike, payload,
-                         runs, cfg, budget, uuid=uuid):
+                         runs, cfg, budget, fallback_uuid=uuid):
                 room -= 1
                 budget -= 1
                 enqueued += 1
@@ -1063,18 +1081,34 @@ def _has_frames(uuid):
     return bool((res or {}).get("frames"))
 
 
-def representative_uuid(signatures, buildid, channel, product, runs):
-    """The report the brief is built around: one with a stored stack, preferring one the ordinary
-    pipeline finished a run on (its dossier carries the most context), then the earliest."""
+def replays_test_case(uuid):
+    """Whether the report's page is a Bugzilla attachment (``utils.is_test_case_page``).
+
+    An unreadable report is not one."""
+    from crashclouseau import inspector
+
+    try:
+        return utils.is_test_case_page(inspector.get_crash_data(uuid, download=False).get("url"))
+    except Exception:
+        logger.warning("spike: cannot read the page of %s", uuid, exc_info=True)
+        return False
+
+
+def representative_uuid(signatures, buildid, channel, product, runs, fallback_uuid=None):
+    """Choose a stored stack, preferring completed triage and then the earliest report.
+
+    A Socorro sample can supply a report when no stored stack qualifies."""
     reports = reports_for(signatures, buildid, channel, product)
-    if not reports:
-        return None
     done = {r["uuid"] for r in runs if r.get("status") == "done"}
     ordered = [u for u, _p in reports if u in done] + [u for u, _p in reports if u not in done]
     for uuid in ordered:
-        if _has_frames(uuid):
+        if not _has_frames(uuid):
+            continue
+        if not replays_test_case(uuid):
             return uuid
-    return None
+        if uuid == fallback_uuid:
+            fallback_uuid = None
+    return fallback_uuid if fallback_uuid and not replays_test_case(fallback_uuid) else None
 
 
 # --------------------------------------------------------------------------- #
@@ -1328,7 +1362,8 @@ def build_spike_brief(esc, light=False):
         "candidates": {"onstack": [], "window": [], "window_extent": None},
         "candidate_nodes": {},
     }
-    if light:
+    # A replay can be settled from the report alone. Skip the investigation's extra queries.
+    if light or utils.is_test_case_page((brief["raw_crash"] or {}).get("url")):
         return brief
     cands = seed.get("candidates") or []
     onstack = [c for c in cands if c.get("score") is not None]
@@ -1439,7 +1474,9 @@ def run_spike_escalation(escalation_id):
     raptor = bool((esc.payload or {}).get("raptor_lake")) and not analysed
     try:
         findings, grounded = None, False
-        brief = build_spike_brief(esc, light=True) if raptor or analysed else build_spike_brief(esc)
+        brief = build_spike_brief(esc, light=raptor or analysed)
+        if _decline_test_case(esc, brief):
+            return
         if analysed:
             from crashclouseau.agent.spike_agent import SpikeFindings
 
@@ -2804,9 +2841,11 @@ def _retry_filings(cfg):
                 # Avoid a separate contention wait for each remaining retry.
                 break
             try:
+                brief = build_spike_brief(esc, light=True)
+                if _decline_test_case(esc, brief):
+                    continue
                 findings = (SpikeFindings.model_validate(payload["findings"])
                             if payload.get("findings") else None)
-                brief = build_spike_brief(esc, light=True)
                 brief["culprit_in_window"] = bool(payload.get("culprit_in_window"))
                 grounded = bool(payload.get("grounded"))
                 result = (_file_raptor_lake(esc, brief, findings, grounded)

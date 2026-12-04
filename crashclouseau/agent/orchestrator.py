@@ -4341,6 +4341,25 @@ def _spike_reopens(seed):
         return True
 
 
+def _test_case_decided_before_run(seed):
+    """Return a zero-cost abstain when the crashing page is a Bugzilla attachment, else None."""
+    if not utils.is_test_case_page(((seed or {}).get("raw_crash") or {}).get("url")):
+        return None
+    from crashclouseau.agent.result import CrashTriageResult
+    from crashclouseau.agent.schema import Dossier
+
+    # Keep protected URL details out of the dossier. The suppression also blocks incomplete-fix filing.
+    dossier = Dossier(
+        verdict=Verdict(
+            decision=Decision.abstain, confidence=Confidence.low,
+            abstain_reason=("not run: the crashing page is a Bugzilla attachment, so this report "
+                            "replays a known bug's test case rather than a user crash"),
+        ),
+    )
+    dossier.corroborations["test_case_suppressed"] = True
+    return CrashTriageResult(dossier=dossier, num_turns=0, total_cost_usd=0.0)
+
+
 def _cooldown_decided_before_run(seed):
     """Return a zero-cost abstain if the cooldown applies, otherwise None.
 
@@ -5806,11 +5825,15 @@ def run_evidence_agent(uuid, force=False):
         # Forced retriggers bypass the pre-run shortcuts.
         decided, decided_by = None, None
         if not force:
-            decided, decided_by = _hardware_decided_before_run(seed), "bit_flip_gate"
-            if decided is None:
-                decided, decided_by = _hot_engine_decided_before_run(seed), "hot_engine_gate"
-            if decided is None:
-                decided, decided_by = _cooldown_decided_before_run(seed), "repeat_cooldown"
+            for decided_by, gate in (
+                ("test_case_gate", _test_case_decided_before_run),
+                ("bit_flip_gate", _hardware_decided_before_run),
+                ("hot_engine_gate", _hot_engine_decided_before_run),
+                ("repeat_cooldown", _cooldown_decided_before_run),
+            ):
+                decided = gate(seed)
+                if decided is not None:
+                    break
         if decided is not None:
             payload = {**decided.model_dump(mode="json"), "decided_before_run": decided_by}
             if run_started:

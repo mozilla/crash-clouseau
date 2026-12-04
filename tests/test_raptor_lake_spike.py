@@ -58,12 +58,12 @@ class TestDetection(unittest.TestCase):
         with mock.patch.object(se, "_fixed_before_spending", return_value=None), \
                 mock.patch.object(se, "_raptor_lake_before_spending", return_value=noise) as gate, \
                 mock.patch.object(se, "_raptor_lake_spike", return_value=raptor), \
+                mock.patch.object(se, "representative_uuid", return_value="u-1"), \
                 mock.patch.object(models.SpikeEscalation, "create", side_effect=create), \
                 mock.patch.object(se, "_start", return_value=True):
             started = se._escalate("mozilla::Foo::Bar", ["mozilla::Foo::Bar"], "Firefox", "beta",
                                    date(2026, 11, 3), "20261102090405", SPIKE,
-                                   {"spike": SPIKE, "spike_sentence": "s"}, [], CFG, 5,
-                                   uuid="u-1")
+                                   {"spike": SPIKE, "spike_sentence": "s"}, [], CFG, 5)
         return started, created, gate
 
     def test_a_raptor_lake_spike_passes_the_signature_wide_hardware_decline(self):
