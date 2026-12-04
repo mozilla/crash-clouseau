@@ -537,6 +537,12 @@ def _spike_numbers(spike):
             pings.get("per_million", "?"), spike.get("major", "?"),
             pings.get("from_per_million", "?"), spike.get("from_major", "?"),
             pings.get("ratio", "?"), pings.get("z", "?"))
+    if spike.get("kind") == "ping_rise":
+        pings = spike.get("pings") or {}
+        return "pings {}/M DAU vs {} · {} · {} clients{}".format(
+            pings.get("per_million", "?"), pings.get("from_per_million", "?"),
+            "{}x".format(pings["ratio"]) if pings.get("ratio") is not None else "from ~0",
+            pings.get("clients", "?"), z_str)
     if spike.get("kind") == "version_step":
         return "{} inst on {} vs {} on {} · {}x{}".format(
             spike.get("installs", "?"), spike.get("major", "?"), spike.get("from_installs", "?"),

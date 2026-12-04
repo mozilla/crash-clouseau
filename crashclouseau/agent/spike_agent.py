@@ -442,6 +442,9 @@ def _user_prompt(brief: dict) -> str:
         "Signature: {}".format(brief.get("signature", "")),
         "Product / channel / version: {} {} {}".format(
             brief.get("product") or "Firefox", channel, brief.get("version") or ""),
+        "Representative report's build: {} (crash pings rose from {} to {})".format(
+            brief.get("buildid") or "?", spike.get("window_start") or "?",
+            spike.get("window_end") or "?") if spike.get("kind") == "ping_rise" else
         "Spiking build: {} (build-day {})".format(brief.get("buildid") or "?",
                                                   brief.get("build_day") or "?"),
         "Representative crash report: {}".format(brief.get("uuid") or "?"),
@@ -487,12 +490,34 @@ def _user_prompt(brief: dict) -> str:
                          "on crash pings per million daily users): few reports and stacks "
                          "may exist, and a missing report is not evidence against the rise."
                          .format(bars["ratio"], bars["z_min"]))
+                report = spike.get("report")
+                if report and not report.get("recent"):
+                    when += (" The representative report PREDATES this major ({}): its stack "
+                             "shows the crash, but its build is not where the rise began."
+                             .format(report.get("date") or "unknown date"))
             lines.append(
                 "  (a RELEASE VERSION STEP compares major versions. The bars are {}x the previous major's "
                 "share of installations and z={}, with a floor of {} installations scaled to the "
                 "period. {} The build above is where the representative report "
                 "comes from.)".format(spike.get("ratio_min"), spike.get("z_min"),
                                       spike.get("min_installs"), when))
+    if spike.get("kind") == "ping_rise":
+        report = spike.get("report") or {}
+        lines.append(
+            "  (a CRASH-PING RISE compares this signature's crash pings per million daily users "
+            "over the last days with the days before, on the same channel. The bars are {}x and "
+            "z={}, with at least {} clients ({} for a signature that was almost absent). Crash "
+            "reports reach crash-stats for a fraction of crashes and for some processes (GPU) "
+            "almost never, so few reports and stacks may exist, and a missing report is not "
+            "evidence against the rise. {} Look for what changed on these dates: a landing, "
+            "a merge, a rollout, a server-side or Remote Settings change, a third-party, driver "
+            "or OS update.)".format(
+                spike.get("ratio_min"), spike.get("z_min"), spike.get("min_clients"),
+                spike.get("new_min_clients"),
+                "The representative report is from the rise's dates." if report.get("recent")
+                else "The representative report PREDATES the rise ({}): its stack shows the "
+                "crash, but its build is not where the rise began.".format(
+                    report.get("date") or "unknown date")))
     lines += _version_series_lines(brief.get("version_series"), spike)
     if brief.get("trend_sentence"):
         lines.append("Rate over the last week: " + brief["trend_sentence"])
@@ -554,6 +579,10 @@ def _user_prompt(brief: dict) -> str:
     elif spike.get("kind") == "version_step":
         lines += ["", "No pushlog window is given. Use the series to narrow the onset, then "
                       "mcp__history__* and blame to inspect relevant changes."]
+    elif spike.get("kind") == "ping_rise":
+        lines += ["", "No pushlog window is given. Use the daily reports to narrow the onset, "
+                      "then mcp__history__* and blame on the crashing files to find what "
+                      "changed."]
     elif not onstack:
         lines += ["", "No candidate changesets could be enumerated for this build (the pushlog "
                       "window was unavailable); use mcp__history__* and blame on the crashing "

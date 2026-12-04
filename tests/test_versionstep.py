@@ -10,7 +10,7 @@ from unittest import mock
 from tests import REAL_VERSION_SCAN
 from tests.test_spike_escalation import _FakeEscalation
 
-from crashclouseau import config, models, spike_report, spikes, versionstep
+from crashclouseau import config, models, pingrise, spike_report, spikes, versionstep
 from crashclouseau.agent import spike_agent, spike_escalation as se
 
 CFG = dict(config.get_version_step())
@@ -423,6 +423,7 @@ class TestTheSweep(unittest.TestCase):
             mock.patch.object(models.SpikeEscalation, "count_since", return_value=0),
             mock.patch.object(models.SpikeEscalation, "create", side_effect=create),
             mock.patch.object(se, "classic_runs", return_value=[]),
+            mock.patch.object(pingrise, "sample_report", return_value=None),
         ]
         for patch in patches:
             self.enterContext(patch)
@@ -908,6 +909,30 @@ class TestPingSweep(unittest.TestCase):
         versionstep.sample_uuid.return_value = None
         self.assertEqual(self._sweep(5), 0)
         self.assertEqual(self.created, [])
+
+    def test_a_large_ping_step_uses_an_older_report_even_if_triage_filed_for_its_build(self):
+        versionstep.sample_uuid.return_value = None
+        pingrise.sample_report.return_value = {
+            "uuid": "u-old", "buildid": "20260801000000", "date": "2026-08-02",
+            "version": "155.0", "recent": False}
+        se.classic_runs.return_value = [{"status": "done", "filed_bug": {"bug": 1}}]
+        self.assertEqual(self._sweep(0), 1)
+        args, kw = self.escalate.call_args
+        self.assertEqual((args[5], kw["fallback_uuid"]), ("20260801000000", "u-old"))
+        self.assertEqual(args[6]["report"]["date"], "2026-08-02")
+        self.assertIn("the report analysed is older (2026-08-02, version 155.0)",
+                      args[7]["spike_sentence"])
+        _, kw = pingrise.sample_report.call_args
+        self.assertEqual(kw["older_since"], date(2026, 9, 29) - timedelta(days=config.get_ping_rise()["older_report_days"]))
+        self.assertEqual(self.created, [])
+
+    def test_a_small_ping_step_waits_for_a_recent_report(self):
+        versionstep.sample_uuid.return_value = None
+        small = dict(_ping_only_fire(0), pings=dict(PING, **PING_STEP, clients=150))
+        versionstep.scan.return_value = dict(_result(), fires=[small])
+        self.assertEqual(se._sweep_version_steps("Firefox", "release", self.cfg, 2), 0)
+        pingrise.sample_report.assert_not_called()
+        self.assertTrue(self.created[0].awaiting_report)
 
     def test_a_ping_step_with_a_report_is_escalated(self):
         self.assertEqual(self._sweep(5), 1)

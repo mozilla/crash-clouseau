@@ -73,8 +73,8 @@ from functools import cache
 from types import SimpleNamespace
 
 from crashclouseau import (
-    app, bugcomponents, bugzilla_apply, config, db, disclosure, models, net, pushlog, r8,
-    report_bug, samesite, sensitive, sigage, sigfamily, sigtrend, spike_report, spikes, tools,
+    app, bugcomponents, bugzilla_apply, config, db, disclosure, models, net, pingrise, pushlog,
+    r8, report_bug, samesite, sensitive, sigage, sigfamily, sigtrend, spike_report, spikes, tools,
     utils, versionstep, worker,
 )
 from crashclouseau.logger import logger
@@ -128,6 +128,7 @@ def sweep_real_spikes():
                         break
                     n = _sweep_channel(product, channel, cfg, room)
                     n += _sweep_version_steps(product, channel, cfg, room - n)
+                    n += _sweep_ping_rises(product, channel, cfg, room - n)
                     room -= n
                     enqueued += n
             return enqueued
@@ -349,9 +350,11 @@ def _triage_filed(signature, product, channel, day, picked, spike, payload, runs
 def _escalate(signature, siblings, product, channel, day, picked, spike, payload, runs, cfg,
               budget, fallback_uuid=None):
     """Apply pre-spend checks and return whether an investigation was enqueued."""
-    fixed = _fixed_before_spending(signature, siblings, product, picked)
+    rise_since = _rise_since(spike)
+    fixed = _fixed_before_spending(signature, siblings, product,
+                                   _fixed_cutoff(picked, rise_since))
     if fixed is not None:
-        reason = _fixed_decline(fixed, picked)
+        reason = _fixed_decline(fixed, picked, rise_since)
         row = models.SpikeEscalation.create(
             signature, product, channel, day, buildid=picked, kind=spike["kind"],
             payload=dict(payload, filing={"filed": False, "bug": fixed["id"],
@@ -765,6 +768,9 @@ def _sweep_version_steps(product, channel, cfg, room):
             sample = versionstep.sample_uuid(product, channel, siblings, result["major"], day,
                                              fire.get("version"))
             ping_only = fire.get("source") == "pings"
+            if sample is None and ping_only:
+                sample = _older_report(product, channel, siblings, day, fire.get("pings"), spike,
+                                       payload)
             if sample is None:
                 if ping_only and waiting is None and fire.get("installs") == 0:
                     models.SpikeEscalation.create(
@@ -780,7 +786,9 @@ def _sweep_version_steps(product, channel, cfg, room):
             runs = classic_runs(siblings, picked, channel)
             if any(r.get("status") in ("pending", "running") for r in runs):
                 continue
-            if _triage_filed(signature, product, channel, day, picked, spike, payload, runs):
+            # A filing for the historical build does not cover the current rise.
+            if _rise_since(spike) is None and _triage_filed(
+                    signature, product, channel, day, picked, spike, payload, runs):
                 continue
             if _escalate(signature, siblings, product, channel, day, picked, spike, payload,
                          runs, cfg, budget, fallback_uuid=uuid):
@@ -791,6 +799,102 @@ def _sweep_version_steps(product, channel, cfg, room):
     except Exception:
         logger.error("spike: version-step sweep failed for %s %s", product, channel,
                      exc_info=True)
+        return 0
+
+
+def _older_report(product, channel, siblings, since, pings, spike, payload):
+    """Sample a report for a large ping rise and update the payload if found."""
+    rcfg = config.get_ping_rise()
+    if not pingrise.is_large(pings, (rcfg["large"] or {}).get(channel)):
+        return None
+    report = pingrise.sample_report(
+        product, channel, siblings, since,
+        older_since=since - timedelta(days=rcfg["older_report_days"]))
+    if report is None:
+        return None
+    spike["report"] = report
+    payload["spike_sentence"] = spikes.describe(spike, channel)
+    return report["uuid"], report["buildid"]
+
+
+def _sweep_ping_rises(product, channel, cfg, room):
+    """Return the number of ping-rise investigations enqueued.
+
+    Search from the window start and allow a historical report for large rises.
+    Keep a placeholder if neither search finds a report.
+    """
+    rcfg = config.get_ping_rise()
+    if (not rcfg["enabled"] or room <= 0 or product not in rcfg["products"]
+            or channel not in rcfg["channels"]):
+        return 0
+    try:
+        now = datetime.now(timezone.utc)
+        result = pingrise.scan(channel, now.date(), rcfg)
+        if not result or not result.get("fires"):
+            return 0
+        budget = cfg["breaker_runs_per_day"] - models.SpikeEscalation.count_since(
+            product, channel, now.replace(hour=0, minute=0, second=0, microsecond=0))
+        since = now - timedelta(days=cfg["once_per_days"])
+        enqueued = 0
+        for fire in result["fires"]:
+            if room <= 0:
+                break
+            signature = fire["signature"]
+            if config.is_ignored_signature(signature) or sigfamily.has_windows_symbol_gap(signature):
+                continue
+            siblings = sorted(set(utils.lambda_siblings(signature)) | {signature})
+            if models.SpikeEscalation.latest_for_signature(siblings, product, channel, since):
+                continue
+            waiting = models.SpikeEscalation.waiting_for(
+                [signature], product, channel, "ping_rise", since)
+            day = waiting.build_day if waiting is not None else result["window_end"]
+            prefix = next((p for p in rcfg["record_only_prefixes"] if signature.startswith(p)),
+                          None)
+            if prefix is not None:
+                spike = pingrise.spike_facts(product, result, fire, None)
+                row = models.SpikeEscalation.create(
+                    signature, product, channel, day, kind="ping_rise", payload={
+                        "spike": spike, "siblings": siblings,
+                        "spike_sentence": spikes.describe(spike, channel),
+                        "skipped": "recorded only: {!r} signatures are not investigated "
+                        "(agent.ping_rise.record_only_prefixes)".format(prefix)})
+                row.set_status("done")
+                continue
+            large = fire.get("large")
+            report = pingrise.sample_report(
+                product, channel, siblings, result["window_start"],
+                older_since=(result["window_start"] - timedelta(days=rcfg["older_report_days"])
+                             if large else None),
+                major=result["major"] if result.get("same_major") else None)
+            spike = pingrise.spike_facts(product, result, fire, report)
+            payload = {"spike": spike, "siblings": siblings,
+                       "spike_sentence": spikes.describe(spike, channel)}
+            if report is None:
+                if waiting is None:
+                    models.SpikeEscalation.create(
+                        signature, product, channel, day, kind="ping_rise", payload=dict(
+                            payload, awaiting_report=True, skipped="recorded only: crash pings "
+                            "rose but no crash report of it is on Socorro since {}{}".format(
+                                result["window_start"], "" if large else
+                                ", and the rise is below the bars for an older report")))
+                continue
+            if budget <= cfg["breaker_runs_per_day"] // 2:
+                continue
+            uuid, picked = report["uuid"], report["buildid"]
+            runs = classic_runs(siblings, picked, channel)
+            if any(r.get("status") in ("pending", "running") for r in runs):
+                continue
+            if report["recent"] and _triage_filed(signature, product, channel, day, picked, spike,
+                                                  payload, runs):
+                continue
+            if _escalate(signature, siblings, product, channel, day, picked, spike, payload,
+                         runs, cfg, budget, fallback_uuid=uuid):
+                room -= 1
+                budget -= 1
+                enqueued += 1
+        return enqueued
+    except Exception:
+        logger.error("spike: ping-rise sweep failed for %s %s", product, channel, exc_info=True)
         return 0
 
 
@@ -898,13 +1002,28 @@ def _fixed_before_spending(signature, siblings, product, buildid):
     return None
 
 
-def _fixed_decline(fixed, buildid):
+def _fixed_cutoff(buildid, rise_since):
+    """Use the rise date for a historical report and the build ID otherwise."""
+    return rise_since.strftime("%Y%m%d000000") if rise_since is not None else buildid
+
+
+def _rise_since(spike):
+    """Return the window start when the representative report predates the rise."""
+    report = spike.get("report") or {}
+    if report.get("recent") is False:
+        return _parse_day(spike.get("window_start"))
+    return None
+
+
+def _fixed_decline(fixed, buildid, rise_since=None):
     """Why nothing is written about a spike on a fixed bug's pre-fix builds, for the record."""
     resolved = fixed.get("resolved")
     when = resolved.strftime("%Y-%m-%d") if hasattr(resolved, "strftime") else str(resolved or "?")
-    return ("bug {} was fixed on {}, after build {} was produced: the spike is the pre-fix "
-            "population of a crash already diagnosed and fixed, and there is nothing to add"
-            .format(fixed.get("id"), when, buildid))
+    after = ("the rise began on {}".format(rise_since.isoformat()) if rise_since is not None
+             else "build {} was produced".format(buildid))
+    return ("bug {} was fixed on {}, after {}: the spike is the pre-fix population of a crash "
+            "already diagnosed and fixed, and there is nothing to add"
+            .format(fixed.get("id"), when, after))
 
 
 def _culprit_backout(findings, grounded, channel, buildid):
@@ -1373,6 +1492,9 @@ def build_spike_brief(esc, light=False):
         window, extent = [], None
         brief["version_series"] = versionstep.cycle_series(
             esc.product, siblings, spike.get("major"), esc.build_day)
+    elif spike.get("kind") == "ping_rise" and not (spike.get("report") or {}).get("recent"):
+        # An older report supplies a stack, so skip the pushlog window for its build.
+        window, extent = [], None
     else:
         window, extent = _window_for(uuid_info, seed)
     brief["candidates"] = {"onstack": onstack, "window": window, "window_extent": extent}
@@ -2227,12 +2349,13 @@ def file_spike_bug(esc, brief, findings, grounded=True):
     # Fixed declines write nothing; skip mode also declines other fallback venues.
     venue_kind = "open" if venue is not None else None
     if venue is None:
+        rise_since = _rise_since((esc.payload or {}).get("spike") or {})
         below = resolve_venue_below_public(
-            siblings, product, esc.buildid, token,
+            siblings, product, _fixed_cutoff(esc.buildid, rise_since), token,
             bucket=bucket_key or None, bucket_title=bucket_title or None)
         if below is not None and below["kind"] == "fixed":
             return dict(result, bug=below["id"], venue_kind="fixed",
-                        skipped=_fixed_decline(below, esc.buildid))
+                        skipped=_fixed_decline(below, esc.buildid, rise_since))
         if below is not None and below["kind"] == "own_unknown_bucket":
             return dict(result, bug=below["id"], venue_kind="own_unknown_bucket",
                         skipped=("our earlier bug {} on this signature is not recorded as this "

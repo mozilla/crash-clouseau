@@ -327,7 +327,10 @@ def describe(spike, channel=None, build_day=None, buildid=None):
                 spike["ratio"], spike.get("z"), bar)
         evidence = (pings, "Crash reports: " + reports) if ping_only else (reports, pings)
         return " ".join(filter(None, (*evidence, onset_sentence(spike),
-                                      selected_version_sentence(spike), concurrent_sentence(spike))))
+                                      selected_version_sentence(spike), concurrent_sentence(spike),
+                                      report_sentence(spike))))
+    if spike.get("kind") == "ping_rise":
+        return ping_rise_sentence(spike)
     if spike.get("kind") == "rate":
         return (
             "{} distinct installations hit this signature in the last {} days ({} reports), "
@@ -384,6 +387,48 @@ def _ping_step_sentence(spike, product):
             pings.get("first_day"), pings.get("from_per_million"), spike.get("from_major"),
             pings.get("from_days"), pings.get("from_first_day"), pings.get("ratio"),
             pings.get("z"), pings.get("clients") or 0))
+
+
+def ping_rise_sentence(spike):
+    """Describe a crash-ping rise within a channel and the report chosen for it."""
+    pings = spike.get("pings") or {}
+    channel = spike.get("channel") or "this channel"
+    where = "{} {}".format(spike.get("product") or "Firefox", channel.capitalize())
+    if spike.get("same_major"):
+        where += " {}".format(spike.get("major"))
+    before = "{} over the {} days before".format(pings.get("from_per_million"),
+                                                 spike.get("baseline_days"))
+    if pings.get("ratio") is None:
+        rise = "{}, when it was almost absent (z = {}".format(before, pings.get("z"))
+    else:
+        rise = "{}: {}x (z = {}".format(before, pings.get("ratio"), pings.get("z"))
+    text = ("Crash pings, which Firefox sends whether or not a crash report is submitted, show {} "
+            "crash pings of this signature per million daily users on {} from {} to {} against "
+            "{}; sampled from {:,} clients).".format(
+                pings.get("per_million"), where, spike.get("window_start"),
+                spike.get("window_end"), rise, pings.get("clients") or 0))
+    majors = spike.get("majors") or []
+    if not spike.get("same_major") and len(majors) > 1:
+        text += " The {} major sampled changed over these dates ({}).".format(
+            channel, ", ".join(str(m) for m in majors))
+    return " ".join(filter(None, (text, report_sentence(spike))))
+
+
+def report_sentence(spike):
+    """Say how the analysed crash report relates in time to a crash-ping rise."""
+    if spike.get("source") != "pings" or "report" not in spike:
+        return None
+    report = spike.get("report")
+    since = spike.get("window_start") if spike.get("kind") == "ping_rise" else spike.get(
+        "release_day")
+    if not report:
+        return "No crash report of it reached crash-stats since {}.".format(since)
+    when = "{}{}".format(report.get("date") or "an unknown date",
+                         ", version {}".format(report["version"]) if report.get("version") else "")
+    if report.get("recent"):
+        return "The crash report analysed is from {}.".format(when)
+    return ("No crash report of it reached crash-stats since {}; the report analysed is older "
+            "({}), so its build does not mark when the rise began.".format(since, when))
 
 
 def onset_sentence(spike):

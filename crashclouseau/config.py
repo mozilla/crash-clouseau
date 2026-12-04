@@ -1588,6 +1588,34 @@ def get_version_step():
     }
 
 
+def get_ping_rise():
+    """Configure within-channel ping rises and historical report fallback.
+
+    The large thresholds allow a historical report. Set older_report_days to
+    keep that lookup within Socorro's retained history.
+    """
+    a = get_agent().get("ping_rise", {})
+
+    def bars(raw, defaults):
+        return {channel: {k: type(v)(values.get(k, v)) for k, v in defaults.items()}
+                for channel, values in (raw or {}).items()}
+
+    return {
+        "enabled": _env_bool("PING_RISE_ENABLED", a.get("enabled", True)),
+        "products": list(a.get("products", ["Firefox"])),
+        "channels": list(a.get("channels", ["nightly", "beta", "release"])),
+        "recent_days": int(a.get("recent_days", 3)),
+        "baseline_days": int(a.get("baseline_days", 14)),
+        "min_baseline_days": int(a.get("min_baseline_days", 4)),
+        "min_units": int(a.get("min_units", 3)),
+        "older_report_days": int(a.get("older_report_days", 150)),
+        "record_only_prefixes": list(a.get("record_only_prefixes", ["OOM |"])),
+        "bars": bars(a.get("bars"), {"z_min": 5.0, "ratio": 2.0, "min_clients": 100,
+                                     "new_min_clients": 200, "same_major": False}),
+        "large": bars(a.get("large"), {"z_min": 8.0, "ratio": 4.0, "min_clients": 200}),
+    }
+
+
 def get_crash_pings():
     """Return STMO settings. Queries require ``REDASH_API_KEY``."""
     a = get_agent().get("crash_pings", {})

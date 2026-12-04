@@ -1047,6 +1047,28 @@ class TestTheVenueBelowThePublicBugs(_FilerBase):
         self.assertNotIn("retry", res, "a fixed bug does not clear; never retried")
         self.assertEqual((self.comments, self.created), ([], []))
 
+    def _file_rise_with_old_report(self, window_start):
+        esc, brief = self._beta()
+        spike = dict(brief["spike"], kind="ping_rise", window_start=window_start,
+                     report={"recent": False})
+        esc.payload = dict(esc.payload, spike=spike)
+        with mock.patch.object(models.Dossier, "already_filed_for_signature",
+                               return_value={"uuid": "u-0", "bug": 74}), \
+                mock.patch.object(se, "_bug_state", return_value={
+                    "id": 74, "status": "RESOLVED", "resolution": "FIXED",
+                    "resolved": datetime(2026, 9, 5, 10, tzinfo=timezone.utc),
+                    "assigned_to": "fixer@moz.example"}):
+            return se.file_spike_bug(esc, dict(brief, spike=spike), self.findings, grounded=True)
+
+    def test_a_fix_before_the_rise_allows_filing_with_an_older_report(self):
+        self.assertEqual(self._file_rise_with_old_report("2026-09-10")["mode"], "spike_new_bug")
+
+    def test_a_fix_after_the_rise_declines_filing_with_an_older_report(self):
+        res = self._file_rise_with_old_report("2026-09-04")
+        self.assertEqual((res["bug"], res["venue_kind"]), (74, "fixed"))
+        self.assertIn("bug 74 was fixed on 2026-09-05, after the rise began on 2026-09-04",
+                      res["skipped"])
+
     def test_a_fix_already_in_the_build_means_a_new_bug(self):
         esc, brief = self._beta()
         with mock.patch.object(models.Dossier, "already_filed_for_signature",
@@ -1584,6 +1606,20 @@ class TestEscalationRows(unittest.TestCase):
         self.assertIn("@>", str(predicate))
         self.assertIn({"awaiting_report": True}, predicate.params.values())
         query.filter.return_value.order_by.return_value.first.assert_called_once_with()
+
+    def test_waiting_rows_are_found_by_kind_in_sql(self):
+        query = mock.Mock()
+        with mock.patch.object(models.db.session, "query", return_value=query):
+            models.SpikeEscalation.waiting_for(["s"], "Firefox", "beta", "ping_rise",
+                                               datetime(2026, 9, 1))
+        args = query.filter.call_args.args
+        compiled = [a.compile(dialect=models.pg.dialect()) for a in args]
+        self.assertIn("ping_rise", compiled[2].params.values())
+        self.assertNotIn("NOT", str(compiled[-1]))
+        self.assertIn("@>", str(compiled[-1]))
+        self.assertIn({"awaiting_report": True}, compiled[-1].params.values())
+        self.assertIsNone(models.SpikeEscalation.waiting_for([], "Firefox", "beta", "ping_rise",
+                                                             datetime(2026, 9, 1)))
 
 
 _ATTACHMENT = "https://bug1.bmoattachments.org/attachment.cgi?id=2"

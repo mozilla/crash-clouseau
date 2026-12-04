@@ -5065,6 +5065,25 @@ class SpikeEscalation(db.Model):
             .first()
         )
 
+    @staticmethod
+    def waiting_for(signatures, product, channel, kind, since):
+        """The newest ``kind`` placeholder of ``signatures`` awaiting a report since ``since``."""
+        if not signatures:
+            return None
+        return (
+            db.session.query(SpikeEscalation)
+            .filter(
+                SpikeEscalation.product == product,
+                SpikeEscalation.channel == channel,
+                SpikeEscalation.kind == kind,
+                SpikeEscalation.signature.in_(sorted({s[:512] for s in signatures})),
+                SpikeEscalation.created >= since,
+                SpikeEscalation.payload.contains({"awaiting_report": True}),
+            )
+            .order_by(SpikeEscalation.created.desc())
+            .first()
+        )
+
     @property
     def awaiting_report(self):
         """Whether the row is a placeholder awaiting a Socorro report."""

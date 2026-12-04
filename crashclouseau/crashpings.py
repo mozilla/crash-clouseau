@@ -107,15 +107,17 @@ def _cached(key, compute, cached_only=False):
 def _sample_ctes(channel, major, start, end):
     """Weight sample rows by their stratum's population divided by its sample size.
 
+    ``major`` ``None`` keeps whichever major the ingester sampled on each day.
+
     A utility ping with several stratified actors sits in one stratum per actor, each counted
     and sampled on its own; dividing its weight by that count keeps the estimate unbiased.
     ``rw`` is the stratum's weight alone and ``m`` the ping's stratum count: a count is exact
     only when every row has ``rw`` 1 and every ping shows in all of its ``m`` strata."""
     return """
 cfg AS (
-  SELECT id, date, count AS total, utility_actor
+  SELECT id, date, version, count AS total, utility_actor
   FROM `moz-fx-data-shared-prod.crash_ping_ingest_external.ingest_config`
-  WHERE channel = '{channel}' AND version = {major} AND os IN {os}
+  WHERE channel = '{channel}' AND {version} AND os IN {os}
     AND date BETWEEN '{start}' AND '{end}'),
 actors_by_day AS (
   SELECT date, ARRAY_AGG(DISTINCT utility_actor) AS actors
@@ -144,7 +146,8 @@ weighted AS (
   LEFT JOIN p USING (document_id)
   LEFT JOIN actors_by_day ON actors_by_day.date = io.date),
 s AS (SELECT *, rw / m AS w FROM weighted)""".format(
-        channel=channel, major=int(major), os=_DESKTOP_OS, start=start.isoformat(),
+        channel=channel, version="TRUE" if major is None else "version = {}".format(int(major)),
+        os=_DESKTOP_OS, start=start.isoformat(),
         end=end.isoformat())
 
 
@@ -180,23 +183,46 @@ FROM (SELECT *, COUNT(*) OVER (PARTITION BY doc) AS seen
     return out if out and out["sampled"] else None
 
 
+def ingested_majors(channel, start, end):
+    """Return ``{date: major}`` the ingester sampled on ``channel``, or ``None`` on failure."""
+    if channel not in _CHANNELS or end < start:
+        return None
+
+    def compute():
+        sql = """SELECT date, MAX(version) AS version
+FROM `moz-fx-data-shared-prod.crash_ping_ingest_external.ingest_config`
+WHERE channel = '{channel}' AND os IN {os} AND date BETWEEN '{start}' AND '{end}'
+GROUP BY date""".format(channel=channel, os=_DESKTOP_OS, start=start.isoformat(),
+                        end=end.isoformat())
+        rows = query(sql)
+        if rows is None:
+            return None
+        return {date.fromisoformat(str(r["date"])[:10]): int(r["version"])
+                for r in rows if r.get("date") and r.get("version") is not None}
+
+    return _cached(("majors", channel, start, end), compute)
+
+
 def major_rates(channel, major, start, end, min_units=3):
     """Estimate per-signature pings and DAU-days on dates present in both sources.
 
+    With major=None, use the ingested major for each day.
+
     Use squared client totals as a variance proxy so repeat crashes from one client
-    widen the estimated spread. Rows without a client ID are grouped by document ID."""
+    widen the estimated spread. Rows without a client ID are grouped by document ID.
+    """
     if channel not in _CHANNELS or end < start:
         return None
 
     def compute():
         sql = """WITH {ctes},
 days AS (
-  SELECT submission_date AS date, SUM(dau) AS n_dau
-  FROM `moz-fx-data-shared-prod.firefox_desktop.active_users_aggregates`
-  WHERE LOWER(channel) = '{channel}' AND app_version_major = {major}
-    AND submission_date BETWEEN '{start}' AND '{end}'
-    AND submission_date IN (SELECT date FROM cfg)
-  GROUP BY 1 HAVING SUM(dau) > 0),
+  SELECT a.submission_date AS date, SUM(a.dau) AS n_dau
+  FROM `moz-fx-data-shared-prod.firefox_desktop.active_users_aggregates` AS a
+  JOIN (SELECT DISTINCT date, version FROM cfg) AS v
+    ON v.date = a.submission_date AND v.version = a.app_version_major
+  WHERE LOWER(a.channel) = '{channel}' AND a.submission_date BETWEEN '{start}' AND '{end}'
+  GROUP BY 1 HAVING SUM(a.dau) > 0),
 exposure AS (
   SELECT SUM(n_dau) AS dau_days, COUNT(*) AS n_days,
     MIN(date) AS first_day, MAX(date) AS last_day
@@ -210,7 +236,7 @@ by_signature AS (
     SUM(w) AS est, SUM(w * w) AS var
   FROM by_client GROUP BY signature HAVING SUM(n) >= {min_units})
 SELECT * FROM by_signature CROSS JOIN exposure""".format(
-            ctes=_sample_ctes(channel, major, start, end), channel=channel, major=int(major),
+            ctes=_sample_ctes(channel, major, start, end), channel=channel,
             start=start.isoformat(), end=end.isoformat(), min_units=int(min_units))
         rows = query(sql, max_age=86400 if end < date.today() - timedelta(days=2) else None)
         if not rows:
@@ -225,18 +251,32 @@ SELECT * FROM by_signature CROSS JOIN exposure""".format(
                                                 for k in ("units", "clients", "est", "var")}
                                for r in rows if r.get("signature")}}
 
-    return _cached(("major", channel, int(major), start, end, int(min_units)), compute)
+    key_major = None if major is None else int(major)
+    return _cached(("major", channel, key_major, start, end, int(min_units)), compute)
 
 
-def score(before, now, z_min, ratio, min_clients, min_units):
-    """Find increases in pings per DAU-day among signatures with baseline data."""
+def score(before, now, z_min, ratio, min_clients, min_units, new_min_clients=None):
+    """Find ping-rate increases that meet the scoring thresholds.
+
+    Without a usable baseline, new_min_clients enables a z-score and client
+    count test. Those rises have ratio=None.
+    """
     ea, eb = before.get("dau_days") or 0, now.get("dau_days") or 0
     if ea <= 0 or eb <= 0:
         return []
     out = []
     for signature, b in (now.get("signatures") or {}).items():
         a = (before.get("signatures") or {}).get(signature)
-        if not a or a["units"] < min_units or b["clients"] < min_clients or a["est"] <= 0:
+        if not a or a["units"] < min_units or a["est"] <= 0:
+            if new_min_clients is None or b["clients"] < new_min_clients or b["var"] <= 0:
+                continue
+            a = a or {"clients": 0, "est": 0.0, "var": 0.0}
+            ra, rb = a["est"] / ea, b["est"] / eb
+            z = (rb - ra) / math.sqrt(b["var"] / eb ** 2 + a["var"] / ea ** 2)
+            if z >= z_min:
+                out.append(_fire(signature, a, b, ra, rb, None, z))
+            continue
+        if b["clients"] < min_clients:
             continue
         ra, rb = a["est"] / ea, b["est"] / eb
         spread = math.sqrt(b["var"] / eb ** 2 + a["var"] / ea ** 2)
@@ -244,12 +284,15 @@ def score(before, now, z_min, ratio, min_clients, min_units):
             continue
         z, r = (rb - ra) / spread, rb / ra
         if z >= z_min and r >= ratio:
-            out.append({"signature": signature, "clients": b["clients"],
-                        "from_clients": a["clients"], "est": round(b["est"]),
-                        "from_est": round(a["est"]),
-                        "per_million": round(1e6 * rb, 2), "from_per_million": round(1e6 * ra, 2),
-                        "ratio": round(r, 2), "z": round(z, 2)})
+            out.append(_fire(signature, a, b, ra, rb, r, z))
     return sorted(out, key=lambda f: -f["z"])
+
+
+def _fire(signature, a, b, ra, rb, r, z):
+    return {"signature": signature, "clients": b["clients"], "from_clients": a["clients"],
+            "est": round(b["est"]), "from_est": round(a["est"]),
+            "per_million": round(1e6 * rb, 2), "from_per_million": round(1e6 * ra, 2),
+            "ratio": None if r is None else round(r, 2), "z": round(z, 2)}
 
 
 def version_step(channel, major, from_major, release_day, from_release_day, today, cfg):

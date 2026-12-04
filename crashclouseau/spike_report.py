@@ -39,7 +39,10 @@ def spike_paragraph(brief):
         spike, brief.get("channel"), brief.get("build_day"), brief.get("buildid"))
     if not sentence:
         return None
-    parts = ["**Filed because this signature's crash volume spiked.** " + sentence]
+    opener = ("**Filed because this signature's crash pings rose.** "
+              if spike.get("kind") == "ping_rise"
+              else "**Filed because this signature's crash volume spiked.** ")
+    parts = [opener + sentence]
     if spike.get("kind") == "build_day":
         window = "the loudest of the preceding build-days"
         if spike.get("history_days"):

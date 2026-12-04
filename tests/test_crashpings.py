@@ -215,8 +215,8 @@ class MajorRatesTest(unittest.TestCase):
         self.addCleanup(self.db.close)
         self.db.row_factory = sqlite3.Row
         self.db.executescript("""
-            CREATE TABLE cfg (date TEXT);
-            INSERT INTO cfg VALUES ('2026-12-01'), ('2026-12-02');
+            CREATE TABLE cfg (date TEXT, version INTEGER);
+            INSERT INTO cfg VALUES ('2026-12-01', 161), ('2026-12-02', 161);
             CREATE TABLE pings (doc TEXT, signature TEXT, date TEXT, cid TEXT, w REAL);
             INSERT INTO pings VALUES
                 ('one', 'a', '2026-12-01', 'client', 2),
@@ -259,6 +259,25 @@ class MajorRatesTest(unittest.TestCase):
     def test_no_exposure_is_none(self):
         self.assertIsNone(self._rates())
 
+    def test_each_day_counts_the_dau_of_its_ingested_major(self):
+        self.db.execute("UPDATE cfg SET version = 162 WHERE date = '2026-12-02'")
+        self.db.executemany("INSERT INTO active_users VALUES (?, 'release', ?, ?)",
+                            [("2026-12-01", 161, 300), ("2026-12-01", 162, 7),
+                             ("2026-12-02", 161, 9), ("2026-12-02", 162, 500)])
+        out = crashpings.major_rates("release", None, date(2026, 12, 1), date(2026, 12, 3))
+        self.assertEqual((out["days"], out["dau_days"]), (2, 800))
+        self.assertEqual(out["signatures"]["a"]["est"], 114)
+
+
+class SampleCtesTest(unittest.TestCase):
+    def test_a_major_filters_the_strata(self):
+        sql = crashpings._sample_ctes("nightly", 163, date(2026, 12, 1), date(2026, 12, 3))
+        self.assertIn("channel = 'nightly' AND version = 163 AND", sql)
+
+    def test_no_major_keeps_every_ingested_major(self):
+        sql = crashpings._sample_ctes("nightly", None, date(2026, 12, 1), date(2026, 12, 3))
+        self.assertIn("channel = 'nightly' AND TRUE AND", sql)
+
 
 class ScoreTest(unittest.TestCase):
     def test_one_looping_client_does_not_fire(self):
@@ -284,6 +303,15 @@ class ScoreTest(unittest.TestCase):
 
     def test_no_exposure_no_fire(self):
         self.assertEqual(crashpings.score(_major(0, {}), _major(1e8, {}), 5, 2, 100, 3), [])
+
+    def test_a_new_signature_fires_from_zero_above_its_own_floor(self):
+        before = _major(1e8, {"thin": (2, 2, 20.0, 200.0)})
+        now = _major(1e8, {"thin": (300, 300, 3000.0, 1e5), "new": (300, 300, 3000.0, 1e5),
+                           "small": (150, 150, 1500.0, 1e4)})
+        fires = crashpings.score(before, now, 5, 2, 100, 3, new_min_clients=200)
+        self.assertEqual(sorted(f["signature"] for f in fires), ["new", "thin"])
+        self.assertTrue(all(f["ratio"] is None for f in fires))
+        self.assertEqual(next(f for f in fires if f["signature"] == "new")["from_clients"], 0)
 
 
 class VersionStepTest(unittest.TestCase):
