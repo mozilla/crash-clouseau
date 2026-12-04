@@ -5545,9 +5545,13 @@ class PingDaily(db.Model):
                 for r in rows}
 
     @staticmethod
-    def record(rows):
-        """Upsert ``{(channel, day): {major, signatures}}``, keeping any DAU; False on error."""
+    def record(rows, before=None):
+        """Upsert ``{(channel, day): {major, signatures}}``, keeping any DAU, and delete days
+        older than ``before``; False on error."""
         try:
+            if before is not None:
+                db.session.query(PingDaily).filter(PingDaily.day < before).delete(
+                    synchronize_session=False)
             for (channel, day), row in rows.items():
                 stmt = pg.insert(PingDaily).values(
                     channel=channel, day=day, major=row.get("major"),

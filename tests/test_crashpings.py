@@ -208,67 +208,6 @@ class SampleTest(unittest.TestCase):
         self.assertEqual((counts["sampled"], counts["est"], counts["partial"]), (1, 1, 0))
 
 
-class MajorRatesTest(unittest.TestCase):
-    def setUp(self):
-        self.enterContext(mock.patch.object(crashpings, "_CACHE", {}))
-        self.db = sqlite3.connect(":memory:")
-        self.addCleanup(self.db.close)
-        self.db.row_factory = sqlite3.Row
-        self.db.executescript("""
-            CREATE TABLE cfg (date TEXT, version INTEGER);
-            INSERT INTO cfg VALUES ('2026-12-01', 161), ('2026-12-02', 161);
-            CREATE TABLE pings (doc TEXT, signature TEXT, date TEXT, cid TEXT, w REAL);
-            INSERT INTO pings VALUES
-                ('one', 'a', '2026-12-01', 'client', 2),
-                ('two', 'a', '2026-12-01', 'client', 3),
-                ('three', 'a', '2026-12-01', NULL, 4),
-                ('four', 'a', '2026-12-01', NULL, 5),
-                ('five', 'a', '2026-12-02', 'other', 100),
-                ('six', 'rare', '2026-12-01', 'client', 1);
-            CREATE TABLE active_users (submission_date TEXT, channel TEXT,
-                                       app_version_major INTEGER, dau INTEGER);
-        """)
-        self.enterContext(mock.patch.object(crashpings, "_sample_ctes",
-                                            return_value="s AS (SELECT * FROM pings)"))
-        self.enterContext(mock.patch.object(crashpings, "query", side_effect=self._query))
-
-    def _query(self, sql, **kwargs):
-        table = "`moz-fx-data-shared-prod.firefox_desktop.active_users_aggregates`"
-        return [dict(row) for row in self.db.execute(sql.replace(table, "active_users"))]
-
-    def _rates(self):
-        return crashpings.major_rates("release", 161, date(2026, 12, 1), date(2026, 12, 3))
-
-    def test_uses_the_same_days_for_pings_and_dau(self):
-        self.db.executemany("INSERT INTO active_users VALUES (?, 'release', 161, ?)",
-                            [("2026-12-01", 100), ("2026-12-01", 200), ("2026-12-03", 400)])
-        # December 1 contributes (2 + 3)**2 + 4**2 + 5**2 after grouping by client.
-        self.assertEqual(self._rates(), {
-            "days": 1, "first_day": "2026-12-01", "last_day": "2026-12-01", "dau_days": 300,
-            "signatures": {"a": {"units": 4, "clients": 1, "est": 14, "var": 66}},
-        })
-
-    def test_a_ping_in_two_actor_strata_counts_once(self):
-        self.db.execute("INSERT INTO active_users VALUES ('2026-12-01', 'release', 161, 300)")
-        self.db.executemany("INSERT INTO pings VALUES (?, 'multi', '2026-12-01', ?, ?)",
-                            [("d1", "c1", 0.5), ("d1", "c1", 0.5), ("d2", "c2", 1),
-                             ("d3", "c3", 1)])
-        self.assertEqual(self._rates()["signatures"]["multi"],
-                         {"units": 3, "clients": 3, "est": 3, "var": 3})
-
-    def test_no_exposure_is_none(self):
-        self.assertIsNone(self._rates())
-
-    def test_each_day_counts_the_dau_of_its_ingested_major(self):
-        self.db.execute("UPDATE cfg SET version = 162 WHERE date = '2026-12-02'")
-        self.db.executemany("INSERT INTO active_users VALUES (?, 'release', ?, ?)",
-                            [("2026-12-01", 161, 300), ("2026-12-01", 162, 7),
-                             ("2026-12-02", 161, 9), ("2026-12-02", 162, 500)])
-        out = crashpings.major_rates("release", None, date(2026, 12, 1), date(2026, 12, 3))
-        self.assertEqual((out["days"], out["dau_days"]), (2, 800))
-        self.assertEqual(out["signatures"]["a"]["est"], 114)
-
-
 def _indexed(values):
     strings = sorted({v for v in values if v is not None})
     return {"strings": strings, "values": [None if v is None else strings.index(v)
@@ -342,7 +281,11 @@ class PairRatesTest(unittest.TestCase):
                 {("loop", "c"): [30, 30.0], ("a", "y"): [1, 1.0]}]
         self.assertEqual(crashpings.pair_rates(days), {
             "loop": [60, 1, 60.0, 3600.0], "a": [2, 2, 2.0, 2.0]})
-        self.assertEqual(sorted(crashpings.pair_rates(days, min_units=3)), ["loop"])
+
+    def test_scoring_totals_require_enough_sampled_pings(self):
+        totals = {"loop": [60, 1, 60.0, 3600.0], "a": [2, 2, 2.0, 2.0]}
+        self.assertEqual(crashpings.signature_rates(totals, min_units=3), {
+            "loop": {"units": 60, "clients": 1, "est": 60.0, "var": 3600.0}})
 
     def test_a_ping_without_a_client_is_a_cluster_but_not_a_client(self):
         days = [{("a", (None, "x1")): [1, 3.0], ("a", (None, "x2")): [1, 3.0],
@@ -359,16 +302,6 @@ class DailyDauTest(unittest.TestCase):
         self.assertIn("submission_date IN ('2026-11-30', '2026-12-01')", q.call_args.args[0])
         self.assertEqual(out, {("beta", date(2026, 12, 1), 162): 10.0})
         self.assertEqual(crashpings.daily_dau([]), {})
-
-
-class SampleCtesTest(unittest.TestCase):
-    def test_a_major_filters_the_strata(self):
-        sql = crashpings._sample_ctes("nightly", 163, date(2026, 12, 1), date(2026, 12, 3))
-        self.assertIn("channel = 'nightly' AND version = 163 AND", sql)
-
-    def test_no_major_keeps_every_ingested_major(self):
-        sql = crashpings._sample_ctes("nightly", None, date(2026, 12, 1), date(2026, 12, 3))
-        self.assertIn("channel = 'nightly' AND TRUE AND", sql)
 
 
 class ScoreTest(unittest.TestCase):
@@ -404,31 +337,6 @@ class ScoreTest(unittest.TestCase):
         self.assertEqual(sorted(f["signature"] for f in fires), ["new", "thin"])
         self.assertTrue(all(f["ratio"] is None for f in fires))
         self.assertEqual(next(f for f in fires if f["signature"] == "new")["from_clients"], 0)
-
-
-class VersionStepTest(unittest.TestCase):
-    def test_compares_the_new_major_with_the_previous_release_period(self):
-        cfg = {"z_min": 5, "ratio": 2, "min_clients": 100, "min_units": 3}
-        now = dict(_major(5e7, {"a": (300, 300, 3000.0, 150000.0)}), days=7,
-                   first_day="2026-11-26", last_day="2026-12-02")
-        before = dict(_major(1e8, {"a": (100, 100, 1000.0, 50000.0)}), days=12,
-                      first_day="2026-11-12", last_day="2026-11-23")
-        with mock.patch.object(crashpings, "major_rates", side_effect=[now, before]) as m:
-            out = crashpings.version_step("release", 161, 160, date(2026, 11, 24),
-                                          date(2026, 11, 10), date(2026, 12, 3), cfg)
-        self.assertEqual(m.call_args_list[0].args,
-                         ("release", 161, date(2026, 11, 24), date(2026, 12, 2), 3))
-        self.assertEqual(m.call_args_list[1].args,
-                         ("release", 160, date(2026, 11, 10), date(2026, 11, 23), 3))
-        self.assertEqual(out["days"], 7)
-        self.assertEqual(out["from_days"], 12)
-        self.assertEqual([f["signature"] for f in out["fires"]], ["a"])
-
-    def test_unreadable_side_is_none(self):
-        cfg = {"z_min": 5, "ratio": 2, "min_clients": 100, "min_units": 3}
-        with mock.patch.object(crashpings, "major_rates", side_effect=[None, {}]):
-            self.assertIsNone(crashpings.version_step("release", 161, 160, date(2026, 11, 24),
-                                                      date(2026, 11, 10), date(2026, 12, 3), cfg))
 
 
 class RoundTest(unittest.TestCase):

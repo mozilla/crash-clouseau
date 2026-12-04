@@ -13,7 +13,7 @@ import math
 import re
 import time
 from collections import Counter
-from datetime import date, timedelta
+from datetime import date
 
 from urllib3.util import Timeout
 
@@ -109,17 +109,15 @@ def _cached(key, compute, cached_only=False):
 def _sample_ctes(channel, major, start, end):
     """Weight sample rows by their stratum's population divided by its sample size.
 
-    ``major`` ``None`` keeps whichever major the ingester sampled on each day.
-
     A utility ping with several stratified actors sits in one stratum per actor, each counted
     and sampled on its own; dividing its weight by that count keeps the estimate unbiased.
     ``rw`` is the stratum's weight alone and ``m`` the ping's stratum count: a count is exact
     only when every row has ``rw`` 1 and every ping shows in all of its ``m`` strata."""
     return """
 cfg AS (
-  SELECT id, date, version, count AS total, utility_actor
+  SELECT id, date, count AS total, utility_actor
   FROM `moz-fx-data-shared-prod.crash_ping_ingest_external.ingest_config`
-  WHERE channel = '{channel}' AND {version} AND os IN {os}
+  WHERE channel = '{channel}' AND version = {major} AND os IN {os}
     AND date BETWEEN '{start}' AND '{end}'),
 actors_by_day AS (
   SELECT date, ARRAY_AGG(DISTINCT utility_actor) AS actors
@@ -148,8 +146,7 @@ weighted AS (
   LEFT JOIN p USING (document_id)
   LEFT JOIN actors_by_day ON actors_by_day.date = io.date),
 s AS (SELECT *, rw / m AS w FROM weighted)""".format(
-        channel=channel, version="TRUE" if major is None else "version = {}".format(int(major)),
-        os=_DESKTOP_OS, start=start.isoformat(),
+        channel=channel, major=int(major), os=_DESKTOP_OS, start=start.isoformat(),
         end=end.isoformat())
 
 
@@ -271,7 +268,7 @@ def site_pairs(day, timeout_s=120, signatures=None):
     return out
 
 
-def pair_rates(pairs_by_day, min_units=1):
+def pair_rates(pairs_by_day):
     """Sum ``site_pairs`` pairs over days into ``{signature: [units, clients, est, var]}``.
 
     A client's pings over all the days form one cluster: repeat crashes from one client widen
@@ -290,7 +287,7 @@ def pair_rates(pairs_by_day, min_units=1):
         acc[1] += not isinstance(client, tuple)
         acc[2] += w
         acc[3] += w * w
-    return {s: v for s, v in out.items() if v[0] >= min_units}
+    return out
 
 
 def daily_dau(days):
@@ -310,58 +307,6 @@ GROUP BY 1, 2, 3""".format(days=", ".join("'{}'".format(d.isoformat()) for d in 
             float(r["dau"] or 0) for r in rows if r.get("major") is not None}
 
 
-def major_rates(channel, major, start, end, min_units=3):
-    """Estimate per-signature pings and DAU-days on dates present in both sources.
-
-    With major=None, use the ingested major for each day.
-
-    Use squared client totals as a variance proxy so repeat crashes from one client
-    widen the estimated spread. Rows without a client ID are grouped by document ID.
-    """
-    if channel not in _CHANNELS or end < start:
-        return None
-
-    def compute():
-        sql = """WITH {ctes},
-days AS (
-  SELECT a.submission_date AS date, SUM(a.dau) AS n_dau
-  FROM `moz-fx-data-shared-prod.firefox_desktop.active_users_aggregates` AS a
-  JOIN (SELECT DISTINCT date, version FROM cfg) AS v
-    ON v.date = a.submission_date AND v.version = a.app_version_major
-  WHERE LOWER(a.channel) = '{channel}' AND a.submission_date BETWEEN '{start}' AND '{end}'
-  GROUP BY 1 HAVING SUM(a.dau) > 0),
-exposure AS (
-  SELECT SUM(n_dau) AS dau_days, COUNT(*) AS n_days,
-    MIN(date) AS first_day, MAX(date) AS last_day
-  FROM days),
-by_client AS (
-  SELECT signature, cid, COUNT(DISTINCT doc) AS n, SUM(w) AS w
-  FROM s WHERE date IN (SELECT date FROM days)
-  GROUP BY signature, cid, CASE WHEN cid IS NULL THEN doc END),
-by_signature AS (
-  SELECT signature, SUM(n) AS units, COUNT(DISTINCT cid) AS clients,
-    SUM(w) AS est, SUM(w * w) AS var
-  FROM by_client GROUP BY signature HAVING SUM(n) >= {min_units})
-SELECT * FROM by_signature CROSS JOIN exposure""".format(
-            ctes=_sample_ctes(channel, major, start, end), channel=channel,
-            start=start.isoformat(), end=end.isoformat(), min_units=int(min_units))
-        rows = query(sql, max_age=86400 if end < date.today() - timedelta(days=2) else None)
-        if not rows:
-            return None
-        head = rows[0]
-        if not head.get("dau_days"):
-            return None
-        return {"days": int(head.get("n_days") or 0), "first_day": head.get("first_day"),
-                "last_day": head.get("last_day"), "dau_days": float(head["dau_days"]),
-                "signatures": {r["signature"]: {k: float(r[k] or 0) if k in ("est", "var")
-                                                else int(r[k] or 0)
-                                                for k in ("units", "clients", "est", "var")}
-                               for r in rows if r.get("signature")}}
-
-    key_major = None if major is None else int(major)
-    return _cached(("major", channel, key_major, start, end, int(min_units)), compute)
-
-
 def sum_days(days, min_units=3):
     """Sum days with DAU for scoring, or return None if none qualify.
 
@@ -378,8 +323,13 @@ def sum_days(days, min_units=3):
                 acc[i] += value
     return {"days": len(kept), "first_day": kept[0].isoformat(),
             "last_day": kept[-1].isoformat(), "dau_days": sum(days[d]["dau"] for d in kept),
-            "signatures": {s: {"units": u, "clients": c, "est": e, "var": v}
-                           for s, (u, c, e, v) in totals.items() if u >= min_units}}
+            "signatures": signature_rates(totals, min_units)}
+
+
+def signature_rates(totals, min_units=1):
+    """Name the scoring fields and drop signatures below the sampled-ping floor."""
+    return {s: {"units": u, "clients": c, "est": e, "var": v}
+            for s, (u, c, e, v) in totals.items() if u >= min_units}
 
 
 def score(before, now, z_min, ratio, min_clients, min_units, new_min_clients=None):
@@ -420,21 +370,6 @@ def _fire(signature, a, b, ra, rb, r, z):
             "est": round(b["est"]), "from_est": round(a["est"]),
             "per_million": round(1e6 * rb, 2), "from_per_million": round(1e6 * ra, 2),
             "ratio": None if r is None else round(r, 2), "z": round(z, 2)}
-
-
-def version_step(channel, major, from_major, release_day, from_release_day, today, cfg):
-    """Compare the new major through yesterday with the previous major before the release."""
-    yesterday = today - timedelta(days=1)
-    now = major_rates(channel, major, release_day, yesterday, cfg["min_units"])
-    before = major_rates(channel, from_major, from_release_day,
-                         release_day - timedelta(days=1), cfg["min_units"])
-    if now is None or before is None:
-        return None
-    return {"days": now["days"], "first_day": now["first_day"], "last_day": now["last_day"],
-            "from_days": before["days"], "from_first_day": before["first_day"],
-            "from_last_day": before["last_day"],
-            "fires": score(before, now, cfg["z_min"], cfg["ratio"], cfg["min_clients"],
-                           cfg["min_units"])}
 
 
 def round_estimate(value):

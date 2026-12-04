@@ -59,7 +59,9 @@ class _Store:
     def days(self, channel, start, end):
         return {d: dict(r) for (c, d), r in self.rows.items() if c == channel and start <= d <= end}
 
-    def record(self, rows):
+    def record(self, rows, before=None):
+        for key in [k for k in self.rows if before is not None and k[1] < before]:
+            del self.rows[key]
         for key, row in rows.items():
             dau = self.rows.get(key, {}).get("dau")
             self.rows[key] = {"major": row["major"], "signatures": row["signatures"], "dau": dau}
@@ -92,7 +94,9 @@ def _dau(days):
     return out
 
 
-class TestScan(unittest.TestCase):
+class _ScanTest(unittest.TestCase):
+    site_data = staticmethod(_site_day)
+
     def setUp(self):
         for cache in (pingrise._SCANS, pingrise._PAIRS, pingrise._SIGNATURE_PAIRS):
             cache.clear()
@@ -102,11 +106,16 @@ class TestScan(unittest.TestCase):
             self.enterContext(mock.patch.object(models.PingDaily, name,
                                                 side_effect=getattr(self.store, name)))
         self.site = self.enterContext(mock.patch.object(crashpings, "site_pairs",
-                                                        side_effect=_site_day))
+                                                        side_effect=self.site_data))
         self.dau = self.enterContext(mock.patch.object(crashpings, "daily_dau",
                                                        side_effect=_dau))
         self.enterContext(mock.patch.object(pingrise, "_MAX_DOWNLOADS", 100))
         self.enterContext(mock.patch.dict(STRAGGLERS, clear=True))
+
+
+class TestScan(_ScanTest):
+    def setUp(self):
+        super().setUp()
         self.cfg = config.get_ping_rise()
 
     def test_the_window_ends_on_the_newest_day_with_dau(self):
@@ -270,6 +279,94 @@ class TestScan(unittest.TestCase):
         self.assertEqual(run.call_count, 3)
 
 
+def _step_site(day, signatures=None):
+    """Release 160 -> 161 on ``MERGE``: ``v`` goes from one client a day to 20, and ``loop``
+    from one client a day to one client with 30 pings a day."""
+    if day >= MERGE:
+        pairs = {("v", "v{}-{}".format(i, day)): [1, 1.0] for i in range(20)}
+        pairs[("loop", "L")] = [30, 30.0]
+    else:
+        pairs = {("v", "b-{}".format(day)): [1, 1.0], ("loop", "l-{}".format(day)): [1, 1.0]}
+    pairs[("steady", "s-{}".format(day))] = [5, 5.0]
+    if signatures is not None:
+        pairs = {k: v for k, v in pairs.items() if k[0] in signatures}
+    return {"release": {"major": _major("release", day), "pairs": pairs}}
+
+
+class TestVersionStep(_ScanTest):
+    site_data = staticmethod(_step_site)
+    PCFG = {"z_min": 2.0, "ratio": 2.0, "min_clients": 5, "min_units": 3}
+
+    def _step(self):
+        return pingrise.version_step("release", 161, 160, MERGE, date(2026, 11, 12), TODAY,
+                                     self.PCFG)
+
+    def test_a_looping_client_passes_the_screen_but_not_the_exact_count(self):
+        with mock.patch.object(crashpings, "score", wraps=crashpings.score) as score:
+            step = self._step()
+        screened, exact = (c.args[1]["signatures"] for c in score.call_args_list)
+        self.assertEqual((screened["loop"]["clients"], exact["loop"]["clients"]), (7, 1))
+        self.assertEqual(sorted(exact), ["loop", "v"])
+        self.assertEqual([f["signature"] for f in step["fires"]], ["v"])
+        fire = step["fires"][0]
+        self.assertEqual((fire["clients"], fire["ratio"]), (140, 20.0))
+        self.assertEqual((step["days"], step["first_day"], step["last_day"]),
+                         (7, "2026-11-26", "2026-12-02"))
+        self.assertEqual((step["from_days"], step["from_first_day"], step["from_last_day"]),
+                         (14, "2026-11-12", "2026-11-25"))
+
+    def test_exact_scoring_reuses_full_and_candidate_downloads(self):
+        self._step()
+        # Recent days are still in the full-ping cache.
+        downloads = sorted(c.args[0] for c in self.site.call_args_list if c.kwargs.get("signatures"))
+        self.assertEqual(downloads,
+                         [date(2026, 11, 12) + timedelta(days=i) for i in range(15)])
+        self.site.reset_mock()
+        self._step()
+        self.site.assert_not_called()
+
+    def test_a_looping_client_of_the_previous_major_widens_its_spread(self):
+        """The previous major's ``v`` is one client crashing three times a day."""
+        def site(day, signatures=None):
+            out = _step_site(day, signatures)
+            pairs = out["release"]["pairs"]
+            if day < MERGE and pairs.pop(("v", "b-{}".format(day)), None):
+                pairs[("v", "B")] = [3, 3.0]
+            return out
+
+        self.site.side_effect = site
+        cfg = dict(self.PCFG, z_min=6.0)
+        with mock.patch.object(crashpings, "score", wraps=crashpings.score) as score:
+            step = pingrise.version_step("release", 161, 160, MERGE, date(2026, 11, 12), TODAY,
+                                         cfg)
+        screened, exact = (c.args[0]["signatures"]["v"] for c in score.call_args_list)
+        self.assertEqual((screened["var"], exact["var"]), (14 * 9.0, 42.0 ** 2))
+        self.assertEqual(step["fires"], [])
+
+    def test_a_step_is_complete_once_every_day_has_pings_and_dau(self):
+        self.assertFalse(self._step()["complete"])
+        with mock.patch(__name__ + ".LANDED", date(2026, 12, 3)):
+            self.assertTrue(self._step()["complete"])
+
+    def test_a_rollout_day_under_the_dau_share_is_left_out(self):
+        STRAGGLERS[("release", MERGE)] = True
+        step = self._step()
+        self.assertEqual((step["days"], step["first_day"]), (6, "2026-11-27"))
+
+    def test_unreadable_pings_are_none(self):
+        self._step()
+        pingrise._SIGNATURE_PAIRS.clear()
+        self.site.side_effect = lambda day, signatures=None: None
+        self.assertIsNone(self._step())
+        self.store.rows.clear()
+        self.assertIsNone(self._step())
+
+    def test_old_days_are_pruned(self):
+        self.store.rows[("release", date(2026, 9, 1))] = _day_row(158, 1.0)
+        self._step()
+        self.assertNotIn(("release", date(2026, 9, 1)), self.store.rows)
+
+
 def _day_row(major, dau, **signatures):
     return {"major": major, "dau": dau, "signatures": signatures}
 
@@ -315,6 +412,9 @@ class TestPingDailyRows(unittest.TestCase):
             day + timedelta(days=1): dict(_day_row(163, None), dau_share=None)})
         self.assertEqual(models.PingDaily.days(self.CHANNEL, day + timedelta(days=2),
                                                day + timedelta(days=5)), {})
+        self.assertTrue(models.PingDaily.record({}, before=day + timedelta(days=1)))
+        self.assertEqual(sorted(models.PingDaily.days(self.CHANNEL, day, day + timedelta(days=5))),
+                         [day + timedelta(days=1)])
 
 
 class TestSumDays(unittest.TestCase):

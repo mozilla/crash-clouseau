@@ -14,7 +14,7 @@ clients. Group candidates across days before assigning a final score.
 import time
 from datetime import date, timedelta
 
-from . import crashpings, models, spikes, utils
+from . import config, crashpings, models, spikes, utils
 from .logger import logger
 
 _RETRY_S = 3600
@@ -27,7 +27,7 @@ _SCANS: dict = {}
 _PAIRS: dict = {}
 # ``{day: (signatures, site_pairs(day, signatures=...))}`` for exact re-scoring.
 _SIGNATURE_PAIRS: dict = {}
-# Candidate pings of days older than this are dropped from memory.
+# Age cutoff for pruning stored days and cached candidates.
 _KEEP_DAYS = 60
 
 
@@ -56,7 +56,7 @@ def _scan(channel, today, cfg):
     yesterday = today - timedelta(days=1)
     first = yesterday - timedelta(
         days=cfg["recent_days"] + cfg["baseline_days"] + _DAU_LAG_DAYS - 1)
-    days = _days(channel, first, yesterday)
+    days = _stored_days(channel, first, yesterday)
     if days is None:
         return None
     landed = [d for d, row in days.items() if row["dau"] is not None]
@@ -84,13 +84,13 @@ def _scan(channel, today, cfg):
     def kept(lo, hi):
         return [d for d in ready if lo <= d <= hi and (major is None or days[d]["major"] == major)]
 
-    base_days = kept(base_start, base_end)
+    base_days = {d: days[d] for d in kept(base_start, base_end)}
     if len(base_days) < cfg["min_baseline_days"]:
         return dict(out, skipped="fewer than {} usable baseline days on {}".format(
             cfg["min_baseline_days"], major or channel))
     recent = _recent(channel, {d: days[d] for d in kept(start, end)}, yesterday,
                      cfg["min_units"])
-    before = crashpings.sum_days({d: days[d] for d in base_days}, cfg["min_units"])
+    before = crashpings.sum_days(base_days, cfg["min_units"])
     if recent is None or before is None:
         return None
     rise = (bars["z_min"], bars["ratio"], bars["min_clients"], cfg["min_units"])
@@ -98,7 +98,7 @@ def _scan(channel, today, cfg):
     if fires:
         # Without both candidate filters, omitted signatures would look new.
         candidates = {f["signature"] for f in fires}
-        before = _exactly(channel, before, base_days, candidates, cfg["min_units"], yesterday)
+        before = _exact(channel, before, base_days, candidates, cfg["min_units"], yesterday)
         if before is None:
             return None
         screened = dict(recent, signatures={s: v for s, v in recent["signatures"].items()
@@ -111,13 +111,14 @@ def _scan(channel, today, cfg):
     return dict(
         out, fires=fires, same_major=bars["same_major"],
         majors=sorted({days[d]["major"] for d in kept(base_start, end)}),
-        window_start=_day(recent["first_day"]), window_end=_day(recent["last_day"]),
-        days=recent["days"], baseline_start=_day(before["first_day"]),
-        baseline_end=_day(before["last_day"]), baseline_days=before["days"],
+        window_start=date.fromisoformat(recent["first_day"]),
+        window_end=date.fromisoformat(recent["last_day"]), days=recent["days"],
+        baseline_start=date.fromisoformat(before["first_day"]),
+        baseline_end=date.fromisoformat(before["last_day"]), baseline_days=before["days"],
         bars=dict(bars), large_bars=dict(large or {}))
 
 
-def _days(channel, first, last):
+def _stored_days(channel, first, last):
     """Load daily rows and refresh pending DAU for [first, last].
 
     Return None on a storage failure or while backfill is in progress.
@@ -125,8 +126,7 @@ def _days(channel, first, last):
     stored = models.PingDaily.days(channel, first, last)
     if stored is None:
         return None
-    missing = [first + timedelta(days=i) for i in range((last - first).days + 1)]
-    missing = [d for d in missing if d not in stored]
+    missing = [d for d in _date_range(first, last) if d not in stored]
     # Defer scoring while the download cap leaves some days untried.
     complete = len(missing) <= _MAX_DOWNLOADS
     missing = missing[-_MAX_DOWNLOADS:]
@@ -137,7 +137,7 @@ def _days(channel, first, last):
             fresh[(name, day)] = {"major": data["major"],
                                   "signatures": crashpings.pair_rates([data["pairs"]])}
     if fresh:
-        if not models.PingDaily.record(fresh):
+        if not models.PingDaily.record(fresh, before=last - timedelta(days=_KEEP_DAYS)):
             return None
         stored.update({d: dict(row, dau=None) for (name, d), row in fresh.items()
                        if name == channel})
@@ -153,36 +153,77 @@ def _days(channel, first, last):
     return stored if complete else None
 
 
+def version_step(channel, major, from_major, release_day, from_release_day, today, cfg):
+    """Compare the previous and current majors at the release boundary.
+
+    Screen with stored daily totals and re-score candidates by client on
+    each major. complete means every requested day has pings and DAU.
+    """
+    yesterday = today - timedelta(days=1)
+    days = _stored_days(channel, from_release_day, yesterday)
+    if days is None:
+        return None
+    share = config.get_ping_rise()["min_dau_share"]
+
+    def kept(m, lo, hi):
+        return {d: row for d, row in days.items() if lo <= d <= hi and row["major"] == m
+                and row["dau"] and (row.get("dau_share") or 0) >= share}
+
+    now_days = kept(major, release_day, yesterday)
+    from_days = kept(from_major, from_release_day, release_day - timedelta(days=1))
+    now = crashpings.sum_days(now_days, cfg["min_units"])
+    before = crashpings.sum_days(from_days, cfg["min_units"])
+    if now is None or before is None:
+        return None
+    bars = (cfg["z_min"], cfg["ratio"], cfg["min_clients"], cfg["min_units"])
+    fires = crashpings.score(before, now, *bars)
+    if fires:
+        signatures = {f["signature"] for f in fires}
+        now = _exact(channel, now, now_days, signatures, cfg["min_units"], yesterday)
+        if now is None:
+            return None
+        before = _exact(channel, before, from_days, signatures, cfg["min_units"], yesterday)
+        if before is None:
+            return None
+        fires = crashpings.score(before, now, *bars)
+    return {"days": now["days"], "first_day": now["first_day"], "last_day": now["last_day"],
+            "from_days": before["days"], "from_first_day": before["first_day"],
+            "from_last_day": before["last_day"], "fires": fires,
+            "complete": _complete(days, from_release_day, yesterday)}
+
+
+def _date_range(first, last):
+    return (first + timedelta(days=i) for i in range((last - first).days + 1))
+
+
 def _complete(days, first, last):
     """Whether every day on ``[first, last]`` is stored with its DAU."""
-    return all(days.get(first + timedelta(days=i), {}).get("dau") is not None
-               for i in range((last - first).days + 1))
+    return all(days.get(d, {}).get("dau") is not None for d in _date_range(first, last))
 
 
-def _exactly(channel, summed, days, signatures, min_units, last):
-    """``summed`` with ``signatures`` re-summed exactly over ``days``; ``None`` if unreadable."""
-    exact = _exact(channel, sorted(days), signatures, min_units, last)
-    return None if exact is None else dict(summed, signatures=exact)
-
-
-def _exact(channel, days, signatures, min_units, last):
-    """Sum ``signatures``' site pings over ``days``, each client one cluster; ``None`` if a day
-    cannot be read. Each day's pings for those signatures are kept until the day is too old."""
-    for old in [d for d in _SIGNATURE_PAIRS if d < last - timedelta(days=_KEEP_DAYS)]:
+def _exact(channel, period, days, signatures, min_units, last):
+    """Replace the period's signature totals with client-clustered rates for the candidates."""
+    cutoff = last - timedelta(days=_KEEP_DAYS)
+    for old in [d for d in _SIGNATURE_PAIRS if d < cutoff]:
         del _SIGNATURE_PAIRS[old]
     pairs = []
-    for day in days:
-        have, site = _SIGNATURE_PAIRS.get(day, (frozenset(), None))
-        if site is None or not signatures <= have:
-            have = frozenset(have | signatures)
-            site = crashpings.site_pairs(day, signatures=have)
-            if site is None:
-                return None
-            _SIGNATURE_PAIRS[day] = have, site
-        pairs.append({k: v for k, v in (site.get(channel) or {}).get("pairs", {}).items()
-                      if k[0] in signatures})
-    return {s: {"units": u, "clients": c, "est": e, "var": v}
-            for s, (u, c, e, v) in crashpings.pair_rates(pairs, min_units).items()}
+    for day in sorted(days):
+        site = _PAIRS.get(day)
+        have = None
+        if site is None:
+            have, site = _SIGNATURE_PAIRS.get(day, (frozenset(), None))
+            if site is None or not signatures <= have:
+                have = have | signatures
+                site = crashpings.site_pairs(day, signatures=have)
+                if site is None:
+                    return None
+                _SIGNATURE_PAIRS[day] = have, site
+        day_pairs = site.get(channel, {}).get("pairs", {})
+        if have != signatures:
+            day_pairs = {k: v for k, v in day_pairs.items() if k[0] in signatures}
+        pairs.append(day_pairs)
+    return dict(period, signatures=crashpings.signature_rates(
+        crashpings.pair_rates(pairs), min_units))
 
 
 def _site(day, last):
@@ -201,30 +242,19 @@ def _recent(channel, days, last, min_units):
     ``None`` when a day's pairs cannot be read again."""
     if not days:
         return None
-    for old in [d for d in _PAIRS if d < min(days)]:
+    ordered = sorted(days)
+    for old in [d for d in _PAIRS if d < ordered[0]]:
         del _PAIRS[old]
     pairs = []
-    for day in sorted(days):
+    for day in ordered:
         site = _site(day, last)
         if site is None or channel not in site:
             return None
         pairs.append(site[channel]["pairs"])
-    ordered = sorted(days)
     return {"days": len(ordered), "first_day": ordered[0].isoformat(),
             "last_day": ordered[-1].isoformat(),
             "dau_days": sum(days[d]["dau"] for d in ordered),
-            "signatures": {s: {"units": u, "clients": c, "est": e, "var": v}
-                           for s, (u, c, e, v) in crashpings.pair_rates(
-                               pairs, min_units).items()}}
-
-
-def _day(value):
-    if isinstance(value, date):
-        return value
-    try:
-        return date.fromisoformat(str(value)[:10])
-    except ValueError:
-        return None
+            "signatures": crashpings.signature_rates(crashpings.pair_rates(pairs), min_units)}
 
 
 def is_large(pings, bars):

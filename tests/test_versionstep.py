@@ -640,7 +640,7 @@ class TestPingArm(unittest.TestCase):
                                                          return_value=None))
         self.enterContext(mock.patch.object(versionstep, "_versions", return_value=None))
         self.step = self.enterContext(mock.patch.object(
-            versionstep.crashpings, "version_step",
+            pingrise, "version_step",
             return_value=dict(PING_STEP, fires=[dict(PING, signature=SIG), PING])))
         self.clock = self.enterContext(mock.patch.object(versionstep.time, "monotonic",
                                                          return_value=0))
@@ -698,12 +698,15 @@ class TestPingArm(unittest.TestCase):
         self.clock.return_value = 10
         versionstep.with_pings(result, CFG)
         self.assertEqual(self.step.call_count, 1)
-        for at, last_day, calls in ((3600, "2026-10-04", 2), (4000, "2026-10-05", 2),
-                                    (7300, "2026-10-05", 3), (20000, "2026-10-05", 3)):
+        # A step ending yesterday can still miss a day the site failed to serve.
+        for at, complete, calls in ((3600, False, 2), (4000, True, 2), (7300, True, 3),
+                                    (20000, True, 3)):
             self.clock.return_value = at
-            self.step.return_value = dict(step, last_day=last_day)
-            self.assertEqual(len(versionstep.with_pings(result, CFG)["fires"]), 2)
+            self.step.return_value = dict(step, last_day="2026-10-05", complete=complete)
+            merged = versionstep.with_pings(result, CFG)
+            self.assertEqual(len(merged["fires"]), 2)
             self.assertEqual(self.step.call_count, calls)
+        self.assertNotIn("complete", merged["fires"][1]["pings"])
 
     def test_a_failed_refresh_keeps_the_last_step(self):
         result = self._scan()

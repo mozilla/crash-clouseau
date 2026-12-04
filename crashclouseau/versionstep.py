@@ -11,7 +11,7 @@ import math
 import time
 from datetime import datetime, timedelta, timezone
 
-from . import config, crashpings, sigage, spikes, utils
+from . import config, pingrise, sigage, spikes, utils
 from .logger import logger
 
 # Infer release days from each major's share of channel reports.
@@ -297,7 +297,8 @@ _PINGS_RETRY_S = 3600
 
 
 def with_pings(result, cfg=None):
-    """Retry hourly until yesterday is present in both datasets. Keep the last successful merge."""
+    """Retry hourly until every day through yesterday has its pings and DAU. Keep the last
+    successful merge."""
     cfg = cfg or config.get_version_step()
     context = (result or {}).get("context")
     pcfg = cfg.get("pings") or {}
@@ -311,13 +312,12 @@ def with_pings(result, cfg=None):
 
     major = result["major"]
     today = context["spans"][major][1]
-    step = crashpings.version_step(result["channel"], major, result["from_major"],
-                                   result["release_day"], result["from_release_day"], today, pcfg)
+    step = pingrise.version_step(result["channel"], major, result["from_major"],
+                                 result["release_day"], result["from_release_day"], today, pcfg)
     retry_at = now + _PINGS_RETRY_S
     if step is not None:
         merged = _merge_pings(result, step, cfg)
-        yesterday = (today - timedelta(days=1)).isoformat()
-        if str(step["last_day"])[:10] == yesterday:
+        if step.get("complete"):
             retry_at = float("inf")
     context["ping_scan"] = retry_at, merged
     return merged if merged is not None else result
@@ -325,7 +325,7 @@ def with_pings(result, cfg=None):
 
 def _merge_pings(result, step, cfg):
     """Keep Socorro fires first so they get priority in the sweep."""
-    periods = {key: value for key, value in step.items() if key != "fires"}
+    periods = {key: value for key, value in step.items() if key not in ("fires", "complete")}
     pings = {ping["signature"]: dict(ping, **periods) for ping in step["fires"]}
     fires = []
     for fire in result["fires"]:
