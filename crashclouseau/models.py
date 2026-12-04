@@ -5511,7 +5511,8 @@ class HotEngineAudit(db.Model):
 class PingDaily(db.Model):
     """Store daily crash-ping totals by channel.
 
-    A row with dau=None contributes no exposure to a comparison.
+    dau=None means exposure is pending. Zero means the day had DAU rows
+    but no DAU for the sampled channel and major.
     """
 
     __tablename__ = "pingdaily"
@@ -5541,24 +5542,44 @@ class PingDaily(db.Model):
                 for r in rows}
 
     @staticmethod
-    def record(channel, days):
-        """Upsert ``{day: {major, dau, signatures}}``; return False on a database error."""
-        if not days:
-            return True
+    def record(rows):
+        """Upsert ``{(channel, day): {major, signatures}}``, keeping any DAU; False on error."""
         try:
-            for day, row in days.items():
+            for (channel, day), row in rows.items():
                 stmt = pg.insert(PingDaily).values(
-                    channel=channel, day=day, major=row.get("major"), dau=row.get("dau"),
+                    channel=channel, day=day, major=row.get("major"),
                     signatures=row.get("signatures") or {})
                 db.session.execute(stmt.on_conflict_do_update(
                     constraint="pingdaily_row",
-                    set_={k: getattr(stmt.excluded, k) for k in ("major", "dau", "signatures")}))
+                    set_={"major": stmt.excluded.major, "signatures": stmt.excluded.signatures}))
             db.session.commit()
             return True
         except Exception:
-            logger.error("Cannot record the crash-ping days of %s", channel, exc_info=True)
+            logger.error("Cannot record the crash-ping days", exc_info=True)
             db.session.rollback()
             return False
+
+    @staticmethod
+    def record_dau(dau, landed):
+        """Set DAU on rows of ``landed`` days still without it, from ``{(channel, day, major):
+        dau}``; 0 when the row's major has none. Return ``{(channel, day): dau}`` set, or
+        ``None`` on error."""
+        if not landed:
+            return {}
+        try:
+            rows = (db.session.query(PingDaily)
+                    .filter(PingDaily.day.in_(sorted(landed)), PingDaily.dau.is_(None))
+                    .all())
+            out = {}
+            for row in rows:
+                row.dau = out[(row.channel, row.day)] = dau.get(
+                    (row.channel, row.day, row.major), 0.0)
+            db.session.commit()
+            return out
+        except Exception:
+            logger.error("Cannot record the crash-ping DAU", exc_info=True)
+            db.session.rollback()
+            return None
 
 
 class OnsetPick(db.Model):

@@ -269,30 +269,96 @@ class MajorRatesTest(unittest.TestCase):
         self.assertEqual(out["signatures"]["a"]["est"], 114)
 
 
-class DailyRatesTest(unittest.TestCase):
-    def test_rows_become_days(self):
-        rows = [
-            {"signature": "a", "date": "2026-12-01", "units": 3, "clients": 2, "est": 6.0,
-             "var": 14.0, "major": None, "n_dau": None},
-            {"signature": "a", "date": "2026-12-02", "units": 1, "clients": 1, "est": 2.0,
-             "var": 4.0, "major": None, "n_dau": None},
-            {"signature": None, "date": "2026-12-01", "units": None, "clients": None,
-             "est": None, "var": None, "major": 163, "n_dau": 1000},
-            {"signature": None, "date": "2026-12-02", "units": None, "clients": None,
-             "est": None, "var": None, "major": 163, "n_dau": None},
-        ]
-        with mock.patch.object(crashpings, "query", return_value=rows) as q:
-            out = crashpings.daily_rates("nightly", date(2026, 12, 1), date(2026, 12, 2))
-        self.assertIn("GROUP BY signature, date, cid", q.call_args.args[0])
-        self.assertEqual(out, {
-            date(2026, 12, 1): {"major": 163, "dau": 1000.0, "signatures": {"a": [3, 2, 6.0, 14.0]}},
-            date(2026, 12, 2): {"major": 163, "dau": None, "signatures": {"a": [1, 1, 2.0, 4.0]}},
-        })
+def _indexed(values):
+    strings = sorted({v for v in values if v is not None})
+    return {"strings": strings, "values": [None if v is None else strings.index(v)
+                                           for v in values]}
 
-    def test_a_failed_read_is_none(self):
-        with mock.patch.object(crashpings, "query", return_value=None):
-            self.assertIsNone(crashpings.daily_rates("beta", date(2026, 12, 1),
-                                                     date(2026, 12, 2)))
+
+class SitePairsTest(unittest.TestCase):
+    DAY = date(2026, 12, 2)
+    ROWS = [  # channel, process, actor, client, crash, version, os, signature
+        ("release", "gpu", None, "c1", "x1", "161.0", "Windows", "a"),
+        ("release", "gpu", None, "c1", "x2", "161.0.1", "Windows", "a"),
+        ("release", "gpu", None, None, "x3", "161.0", "Windows", "a"),
+        ("release", "utility", "mf-media-engine", "c2", "x4", "161.0", "Windows", "b"),
+        ("release", "utility", "mf-media-engine", "c2", "x5", "161.0", "Windows", "b"),
+        ("release", "utility", "audio-decoder-wmf", "c2", "x5", "161.0", "Windows", "b"),
+        ("release", "main", None, "c3", "x6", "161.0", "Android", "fenix"),
+        ("nightly", "main", None, "c4", "x7", "163.0a1", "Linux", "n\x00"),
+    ]
+    COUNTS = {("release", 161, "Windows", "gpu", None): 30,
+              ("release", 161, "Windows", "utility", "mf-media-engine"): 10,
+              ("release", 161, "Windows", "utility", "audio-decoder-wmf"): 4,
+              ("nightly", 163, "Linux", "main", None): 1}
+
+    def _site(self, rows=None, status=200):
+        rows = self.ROWS if rows is None else rows
+        names = ("channel", "process", "ipc_actor", "clientid", "crashid", "version", "os",
+                 "signature")
+        body = {name: _indexed([r[i] for r in rows]) for i, name in enumerate(names)}
+        body["crashid"] = [r[4] for r in rows]
+        return Response(body, status)
+
+    def _pairs(self, response, counts=COUNTS, signatures=None):
+        with mock.patch.object(crashpings.net, "get", return_value=response) as get, \
+                mock.patch.object(crashpings, "stratum_counts", return_value=counts):
+            out = crashpings.site_pairs(self.DAY, signatures=signatures)
+        return get, out
+
+    def test_weights_follow_the_strata(self):
+        get, out = self._pairs(self._site())
+        self.assertEqual(get.call_args.args[0],
+                         "https://crash-pings.mozilla.org/ping_data/2026-12-02")
+        self.assertEqual(out["nightly"], {"major": 163, "pairs": {("n", "c4"): [1, 1.0]}})
+        release = out["release"]
+        self.assertEqual(release["major"], 161)
+        # Three gpu rows share 30 pings; a client-less ping is its own cluster.
+        self.assertEqual(release["pairs"][("a", "c1")], [2, 20.0])
+        self.assertEqual(release["pairs"][("a", (None, "x3"))], [1, 10.0])
+        # x5 sits in two actor strata: one crash, each of its rows weighing half.
+        self.assertEqual(release["pairs"][("b", "c2")], [2, 5.0 + 2.5 + 2.0])
+        self.assertNotIn(("fenix", "c3"), release["pairs"])
+
+    def test_signatures_keep_their_weights_alone(self):
+        _get, out = self._pairs(self._site(), signatures={"b"})
+        self.assertEqual(out["release"]["pairs"], {("b", "c2"): [2, 9.5]})
+        self.assertEqual(out["nightly"], {"major": 163, "pairs": {}})
+
+    def test_a_day_the_site_has_not_built_is_none(self):
+        self.assertIsNone(self._pairs(self._site(status=202))[1])
+
+    def test_unreadable_strata_are_none(self):
+        self.assertIsNone(self._pairs(self._site(), counts=None)[1])
+
+    def test_a_failed_download_is_none(self):
+        with mock.patch.object(crashpings.net, "get", side_effect=OSError("reset")):
+            self.assertIsNone(crashpings.site_pairs(self.DAY))
+
+
+class PairRatesTest(unittest.TestCase):
+    def test_a_client_is_one_cluster_over_the_days(self):
+        days = [{("loop", "c"): [30, 30.0], ("a", "x"): [1, 1.0]},
+                {("loop", "c"): [30, 30.0], ("a", "y"): [1, 1.0]}]
+        self.assertEqual(crashpings.pair_rates(days), {
+            "loop": [60, 1, 60.0, 3600.0], "a": [2, 2, 2.0, 2.0]})
+        self.assertEqual(sorted(crashpings.pair_rates(days, min_units=3)), ["loop"])
+
+    def test_a_ping_without_a_client_is_a_cluster_but_not_a_client(self):
+        days = [{("a", (None, "x1")): [1, 3.0], ("a", (None, "x2")): [1, 3.0],
+                 ("a", "c"): [1, 1.0]}]
+        self.assertEqual(crashpings.pair_rates(days), {"a": [3, 1, 7.0, 19.0]})
+
+
+class DailyDauTest(unittest.TestCase):
+    def test_reads_the_given_days_for_every_channel(self):
+        rows = [{"date": "2026-12-01", "channel": "beta", "major": 162, "dau": 10},
+                {"date": "2026-12-01", "channel": "beta", "major": None, "dau": 5}]
+        with mock.patch.object(crashpings, "query", return_value=rows) as q:
+            out = crashpings.daily_dau([date(2026, 12, 1), date(2026, 11, 30)])
+        self.assertIn("submission_date IN ('2026-11-30', '2026-12-01')", q.call_args.args[0])
+        self.assertEqual(out, {("beta", date(2026, 12, 1), 162): 10.0})
+        self.assertEqual(crashpings.daily_dau([]), {})
 
 
 class SampleCtesTest(unittest.TestCase):

@@ -24,157 +24,211 @@ FIRE = {"signature": "NvGlEglGetFunctions", "clients": 334, "from_clients": 2, "
         "z": 15.2}
 
 
-def _rates(first, last, days, sigs=None):
-    return {"days": days, "first_day": first, "last_day": last, "dau_days": 1e6,
-            "signatures": sigs or {}}
+RISE = date(2026, 11, 30)
+LANDED = date(2026, 12, 2)
+MAJORS = {"nightly": (162, 163), "beta": (161, 162), "release": (160, 161)}
+MERGE = date(2026, 11, 26)
 
 
-def _majors(*spans):
+def _major(channel, day):
+    old, new = MAJORS[channel]
+    return new if day >= MERGE else old
+
+
+def _site_day(day, signatures=None):
+    """Five steady clients a day; ``a`` goes from one client a day to 20 from ``RISE``."""
     out = {}
-    for major, first, last in spans:
-        day = first
-        while day <= last:
-            out[day] = major
-            day += timedelta(days=1)
+    for channel in MAJORS:
+        pairs = {("steady", "c{}".format(i)): [1, 1.0] for i in range(5)}
+        if day >= RISE:
+            pairs.update({("a", "r{}-{}".format(i, day)): [1, 1.0] for i in range(20)})
+        else:
+            pairs[("a", "b-{}".format(day))] = [1, 1.0]
+        if signatures is not None:
+            pairs = {k: v for k, v in pairs.items() if k[0] in signatures}
+        out[channel] = {"major": _major(channel, day), "pairs": pairs}
     return out
+
+
+class _Store:
+    """``models.PingDaily`` in memory."""
+
+    def __init__(self):
+        self.rows = {}
+
+    def days(self, channel, start, end):
+        return {d: dict(r) for (c, d), r in self.rows.items() if c == channel and start <= d <= end}
+
+    def record(self, rows):
+        for key, row in rows.items():
+            dau = self.rows.get(key, {}).get("dau")
+            self.rows[key] = {"major": row["major"], "signatures": row["signatures"], "dau": dau}
+        return True
+
+    def record_dau(self, dau, landed):
+        out = {}
+        for (channel, day), row in self.rows.items():
+            if day in landed and row["dau"] is None:
+                row["dau"] = out[(channel, day)] = dau.get((channel, day, row["major"]), 0.0)
+        return out
+
+
+def _dau(days):
+    return {(c, d, _major(c, d)): 1000.0 for d in days if d <= LANDED for c in MAJORS}
 
 
 class TestScan(unittest.TestCase):
     def setUp(self):
-        pingrise._SCANS.clear()
-        self.addCleanup(pingrise._SCANS.clear)
+        for cache in (pingrise._SCANS, pingrise._PAIRS, pingrise._SIGNATURE_PAIRS):
+            cache.clear()
+            self.addCleanup(cache.clear)
+        self.store = _Store()
+        for name in ("days", "record", "record_dau"):
+            self.enterContext(mock.patch.object(models.PingDaily, name,
+                                                side_effect=getattr(self.store, name)))
+        self.site = self.enterContext(mock.patch.object(crashpings, "site_pairs",
+                                                        side_effect=_site_day))
+        self.dau = self.enterContext(mock.patch.object(crashpings, "daily_dau",
+                                                       side_effect=_dau))
+        self.enterContext(mock.patch.object(pingrise, "_MAX_DOWNLOADS", 100))
         self.cfg = config.get_ping_rise()
-        self.majors = self.enterContext(mock.patch.object(crashpings, "ingested_majors"))
-        self.rates = self.enterContext(mock.patch.object(crashpings, "major_rates"))
-        self.baseline = self.enterContext(mock.patch.object(pingrise, "_baseline"))
-        self.score = self.enterContext(mock.patch.object(crashpings, "score",
-                                                         return_value=[dict(FIRE)]))
 
-    def _full(self):
-        self.rates.side_effect = [_rates("2026-12-01", "2026-12-03", 3)]
-        self.baseline.side_effect = [_rates("2026-11-17", "2026-11-30", 14)]
-
-    def test_nightly_spans_its_majors(self):
-        self.majors.return_value = _majors((162, date(2026, 11, 12), date(2026, 11, 25)),
-                                           (163, date(2026, 11, 26), date(2026, 12, 3)))
-        self._full()
-        out = pingrise.scan("nightly", TODAY, self.cfg)
-        self.assertEqual(self.rates.call_args.args,
-                         ("nightly", None, date(2026, 12, 1), date(2026, 12, 3), 3))
-        self.assertEqual(self.baseline.call_args.args,
-                         ("nightly", None, date(2026, 11, 17), date(2026, 11, 30), 3))
-        self.assertEqual(self.score.call_args.args[2:],
-                         (5.0, 2.0, 10, 3))
-        self.assertEqual(self.score.call_args.kwargs, {"new_min_clients": 20})
+    def test_the_window_ends_on_the_newest_day_with_dau(self):
+        out = pingrise._scan("nightly", TODAY, self.cfg)
+        self.assertEqual((out["window_start"], out["window_end"], out["days"]),
+                         (date(2026, 11, 30), LANDED, 3))
+        self.assertEqual((out["baseline_start"], out["baseline_end"], out["baseline_days"]),
+                         (date(2026, 11, 16), date(2026, 11, 29), 14))
         self.assertEqual((out["major"], out["majors"]), (163, [162, 163]))
-        self.assertEqual((out["window_start"], out["window_end"]),
-                         (date(2026, 12, 1), date(2026, 12, 3)))
-        self.assertTrue(out["fires"][0]["large"])
+        fire, = out["fires"]
+        self.assertEqual((fire["signature"], fire["clients"], fire["ratio"]), ("a", 60, 20.0))
+
+    def _full_downloads(self):
+        return [c for c in self.site.call_args_list if c.kwargs.get("signatures") is None]
+
+    def test_each_day_is_downloaded_and_its_dau_read_once(self):
+        pingrise._scan("nightly", TODAY, self.cfg)
+        downloads = len(self._full_downloads())
+        self.assertEqual(downloads, 21)
+        first, = self.dau.call_args_list
+        self.assertEqual(len(first.args[0]), 21)
+        for channel in ("beta", "release", "nightly"):
+            pingrise._scan(channel, TODAY, self.cfg)
+        self.assertEqual(len(self._full_downloads()), downloads)
+        # Every channel's DAU came from the first read; only the unlanded day is asked again.
+        self.assertEqual([c.args[0] for c in self.dau.call_args_list[1:]],
+                         [[date(2026, 12, 3)]] * 3)
+
+    def test_a_restart_downloads_only_the_recent_days_again(self):
+        pingrise._scan("nightly", TODAY, self.cfg)
+        pingrise._PAIRS.clear()
+        self.site.reset_mock()
+        pingrise._scan("nightly", TODAY, self.cfg)
+        self.assertEqual(sorted(c.args[0] for c in self._full_downloads()),
+                         [date(2026, 11, 30), date(2026, 12, 1), LANDED])
+
+    def test_downloads_are_capped_per_scan(self):
+        with mock.patch.object(pingrise, "_MAX_DOWNLOADS", 8):
+            self.assertIsNone(pingrise._scan("nightly", TODAY, self.cfg))
+            self.assertEqual(self.site.call_count, 8)
+            pingrise._scan("nightly", TODAY, self.cfg)
+            out = pingrise._scan("nightly", TODAY, self.cfg)
+        self.assertEqual(len(self._full_downloads()), 21)
+        self.assertEqual(out["baseline_days"], 14)
+
+    def test_a_landed_day_without_the_major_counts_no_day(self):
+        self.dau.side_effect = lambda days: {
+            k: v for k, v in _dau(days).items() if k[:2] != ("nightly", date(2026, 11, 20))}
+        out = pingrise._scan("nightly", TODAY, self.cfg)
+        self.assertEqual(self.store.rows[("nightly", date(2026, 11, 20))]["dau"], 0.0)
+        self.assertEqual(out["baseline_days"], 13)
 
     def test_release_keeps_to_the_current_major(self):
-        self.majors.return_value = _majors((160, date(2026, 11, 12), date(2026, 11, 25)),
-                                           (161, date(2026, 11, 26), date(2026, 12, 3)))
-        self.rates.return_value = _rates("2026-12-01", "2026-12-03", 3)
-        self.baseline.return_value = _rates("2026-11-26", "2026-11-30", 5)
-        out = pingrise.scan("release", TODAY, self.cfg)
-        self.assertEqual(self.baseline.call_args.args,
-                         ("release", 161, date(2026, 11, 26), date(2026, 11, 30), 3))
+        out = pingrise._scan("release", TODAY, self.cfg)
+        self.assertEqual((out["baseline_start"], out["baseline_end"]),
+                         (MERGE, date(2026, 11, 29)))
         self.assertEqual(out["majors"], [161])
-        self.assertTrue(out["fires"][0]["large"])
 
     def test_release_needs_enough_baseline_days_in_the_major(self):
-        self.majors.return_value = _majors((161, date(2026, 11, 29), date(2026, 12, 3)))
-        out = pingrise.scan("release", TODAY, self.cfg)
+        with mock.patch.object(pingrise, "_DAU_LAG_DAYS", 4), \
+                mock.patch(__name__ + ".MERGE", date(2026, 11, 28)):
+            out = pingrise._scan("release", TODAY, self.cfg)
+        self.assertIn("fewer than 4 baseline days on 161", out["skipped"])
         self.assertEqual(out["fires"], [])
-        self.assertIn("fewer than 4 baseline days", out["skipped"])
-        self.rates.assert_not_called()
 
-    def test_a_missing_yesterday_is_read_again_an_hour_later(self):
-        self.majors.return_value = _majors((163, date(2026, 11, 1), date(2026, 12, 3)))
-        self.rates.side_effect = [_rates("2026-12-01", "2026-12-02", 2)]
-        self.baseline.return_value = _rates("2026-11-17", "2026-11-30", 14)
+    def test_the_baseline_is_re_scored_one_cluster_per_client(self):
+        """One client produces fourteen daily clusters and one period cluster."""
+        def site(day, signatures=None):
+            out = _site_day(day, signatures)
+            if day < RISE:
+                for data in out.values():
+                    data["pairs"].pop(("a", "b-{}".format(day)), None)
+                    if signatures is None or "a" in signatures:
+                        data["pairs"][("a", "L")] = [3, 3.0]
+            return out
+
+        self.site.side_effect = site
+        with mock.patch.object(crashpings, "score", wraps=crashpings.score) as score:
+            out = pingrise._scan("nightly", TODAY, self.cfg)
+        screened, exact = (c.args[0]["signatures"]["a"] for c in score.call_args_list)
+        self.assertEqual((screened["var"], exact["var"]), (14 * 9.0, 42.0 ** 2))
+        self.assertEqual((screened["clients"], exact["clients"]), (14, 1))
+        self.assertEqual(out["fires"], [])
+
+    def test_a_steady_signature_does_not_rise_from_zero_beside_a_candidate(self):
+        """``a`` passes the screen; ``many`` (40 clients a day throughout) is not re-read."""
+        def site(day, signatures=None):
+            out = _site_day(day, signatures)
+            for data in out.values():
+                if signatures is None or "many" in signatures:
+                    data["pairs"].update({("many", "m{}-{}".format(i, day)): [1, 1.0]
+                                          for i in range(40)})
+            return out
+
+        self.site.side_effect = site
+        out = pingrise._scan("nightly", TODAY, self.cfg)
+        self.assertEqual([f["signature"] for f in out["fires"]], ["a"])
+
+    def test_a_day_the_site_failed_is_tried_again(self):
+        self.site.side_effect = lambda day, signatures=None: (
+            None if day == date(2026, 11, 20) else _site_day(day, signatures))
+        out = pingrise._scan("nightly", TODAY, self.cfg)
+        self.assertEqual((out["baseline_days"], out["complete"]), (13, False))
+        self.site.side_effect = _site_day
+        with mock.patch(__name__ + ".LANDED", date(2026, 12, 3)):
+            out = pingrise._scan("nightly", TODAY, self.cfg)
+        self.assertEqual((out["baseline_days"], out["complete"]), (14, True))
+
+    def test_a_failed_write_is_not_scored(self):
+        with mock.patch.object(models.PingDaily, "record", return_value=False):
+            self.assertIsNone(pingrise._scan("nightly", TODAY, self.cfg))
+
+    def test_unreadable_sources_are_none(self):
+        self.dau.side_effect = lambda days: None
+        self.assertIsNone(pingrise._scan("beta", TODAY, self.cfg))
+        self.site.side_effect = lambda day: None
+        self.store.rows.clear()
+        self.assertIsNone(pingrise._scan("beta", TODAY, self.cfg))
+
+    def test_a_result_is_kept_until_an_hour_later(self):
         clock = self.enterContext(mock.patch.object(pingrise.time, "monotonic",
                                                     return_value=1000.0))
-        first = pingrise.scan("nightly", TODAY, self.cfg)
-        self.assertIs(pingrise.scan("nightly", TODAY, self.cfg), first)
-        self.rates.side_effect = [_rates("2026-12-01", "2026-12-03", 3)]
-        clock.return_value = 1000.0 + pingrise._RETRY_S
-        second = pingrise.scan("nightly", TODAY, self.cfg)
-        self.assertEqual(second["window_end"], date(2026, 12, 3))
-        clock.return_value = 1e9
-        self.assertIs(pingrise.scan("nightly", TODAY, self.cfg), second)
-        self.assertEqual(self.rates.call_count, 2)
-
-    def test_a_failed_read_keeps_the_last_good_scan(self):
-        self.majors.return_value = _majors((163, date(2026, 11, 1), date(2026, 12, 3)))
-        self.rates.side_effect = [_rates("2026-12-01", "2026-12-02", 2), None]
-        self.baseline.return_value = _rates("2026-11-17", "2026-11-30", 14)
-        clock = self.enterContext(mock.patch.object(pingrise.time, "monotonic",
-                                                    return_value=1000.0))
-        first = pingrise.scan("nightly", TODAY, self.cfg)
-        clock.return_value = 1000.0 + pingrise._RETRY_S
-        self.assertIs(pingrise.scan("nightly", TODAY, self.cfg), first)
-
-    def test_no_ingest_is_none(self):
-        self.majors.return_value = None
-        self.assertIsNone(pingrise.scan("beta", TODAY, self.cfg))
+        with mock.patch.object(pingrise, "_scan", return_value={"complete": False}) as run:
+            first = pingrise.scan("nightly", TODAY, self.cfg)
+            self.assertIs(pingrise.scan("nightly", TODAY, self.cfg), first)
+            run.return_value = None
+            clock.return_value = 1000.0 + pingrise._RETRY_S
+            self.assertIs(pingrise.scan("nightly", TODAY, self.cfg), first)
+            run.return_value = {"complete": True}
+            clock.return_value += pingrise._RETRY_S
+            final = pingrise.scan("nightly", TODAY, self.cfg)
+            clock.return_value = 1e12
+            self.assertIs(pingrise.scan("nightly", TODAY, self.cfg), final)
+        self.assertEqual(run.call_count, 3)
 
 
 def _day_row(major, dau, **signatures):
     return {"major": major, "dau": dau, "signatures": signatures}
-
-
-class TestBaseline(unittest.TestCase):
-    START, END = date(2026, 11, 17), date(2026, 11, 20)
-
-    def setUp(self):
-        self.stored = {date(2026, 11, 17): _day_row(162, 100.0, a=[2, 1, 4.0, 16.0]),
-                       date(2026, 11, 18): _day_row(162, 100.0, a=[1, 1, 2.0, 4.0])}
-        self.days = self.enterContext(mock.patch.object(
-            models.PingDaily, "days", side_effect=lambda *a: dict(self.stored)))
-        self.record = self.enterContext(mock.patch.object(models.PingDaily, "record"))
-        self.fetch = self.enterContext(mock.patch.object(crashpings, "daily_rates", return_value={
-            date(2026, 11, 19): _day_row(163, 200.0, a=[3, 2, 6.0, 12.0], b=[3, 3, 3.0, 3.0]),
-            date(2026, 11, 20): _day_row(163, 200.0, b=[1, 1, 1.0, 1.0])}))
-
-    def test_only_the_missing_days_are_read_and_stored(self):
-        out = pingrise._baseline("nightly", None, self.START, self.END, 3)
-        self.fetch.assert_called_once_with("nightly", date(2026, 11, 19), date(2026, 11, 20))
-        channel, fresh = self.record.call_args.args
-        self.assertEqual((channel, sorted(fresh)),
-                         ("nightly", [date(2026, 11, 19), date(2026, 11, 20)]))
-        self.assertEqual(out, {"days": 4, "first_day": "2026-11-17", "last_day": "2026-11-20",
-                               "dau_days": 600.0, "signatures": {
-                                   "a": {"units": 6, "clients": 4, "est": 12.0, "var": 32.0},
-                                   "b": {"units": 4, "clients": 4, "est": 4.0, "var": 4.0}}})
-
-    def test_a_stored_span_reads_nothing(self):
-        self.stored.update(self.fetch.return_value)
-        pingrise._baseline("nightly", None, self.START, self.END, 3)
-        self.fetch.assert_not_called()
-
-    def test_same_major_keeps_its_days(self):
-        out = pingrise._baseline("release", 163, self.START, self.END, 1)
-        self.assertEqual((out["days"], out["dau_days"]), (2, 400.0))
-
-    def test_a_recent_day_without_dau_is_not_stored(self):
-        self.fetch.return_value = {date(2026, 11, 19): _day_row(163, None),
-                                   date(2026, 11, 20): _day_row(163, 200.0)}
-        with mock.patch.object(pingrise, "date", wraps=date) as today:
-            today.today.return_value = date(2026, 11, 24)
-            pingrise._baseline("nightly", None, self.START, self.END, 3)
-            self.assertEqual(sorted(self.record.call_args.args[1]), [date(2026, 11, 20)])
-            today.today.return_value = date(2026, 11, 26)
-            pingrise._baseline("nightly", None, self.START, self.END, 3)
-            self.assertEqual(sorted(self.record.call_args.args[1]),
-                             [date(2026, 11, 19), date(2026, 11, 20)])
-
-    def test_failed_reads_are_none(self):
-        self.fetch.return_value = None
-        self.assertIsNone(pingrise._baseline("nightly", None, self.START, self.END, 3))
-        self.days.side_effect = None
-        self.days.return_value = None
-        self.assertIsNone(pingrise._baseline("nightly", None, self.START, self.END, 3))
 
 
 def _is_postgres():
@@ -196,19 +250,25 @@ class TestPingDailyRows(unittest.TestCase):
     def _clean(self):
         db.session.rollback()
         db.session.query(models.PingDaily).filter(
-            models.PingDaily.channel == self.CHANNEL).delete(synchronize_session=False)
+            models.PingDaily.channel.like(self.CHANNEL + "%")).delete(synchronize_session=False)
         db.session.commit()
 
-    def test_days_round_trip_and_upsert(self):
-        day = date(2026, 11, 20)
-        self.assertTrue(models.PingDaily.record(self.CHANNEL, {
-            day: _day_row(163, None, a=[1, 1, 2.0, 4.0]),
-            day + timedelta(days=1): _day_row(163, 9.0)}))
-        self.assertTrue(models.PingDaily.record(self.CHANNEL, {
-            day: _day_row(163, 100.0, a=[3, 2, 6.0, 14.0])}))
+    def test_days_round_trip_upsert_and_dau(self):
+        day, other = date(2026, 11, 20), self.CHANNEL + "-2"
+        self.assertTrue(models.PingDaily.record({
+            (self.CHANNEL, day): _day_row(163, None, a=[1, 1, 2.0, 4.0]),
+            (self.CHANNEL, day + timedelta(days=1)): _day_row(163, None),
+            (other, day): _day_row(162, None)}))
+        done = models.PingDaily.record_dau(
+            {(self.CHANNEL, day, 163): 100.0, (self.CHANNEL, day, 162): 7.0}, {day})
+        self.assertEqual(done, {(self.CHANNEL, day): 100.0, (other, day): 0.0})
+        # A new download keeps the DAU, and recorded DAU is not overwritten.
+        self.assertTrue(models.PingDaily.record({
+            (self.CHANNEL, day): _day_row(163, None, a=[3, 2, 6.0, 14.0])}))
+        self.assertEqual(models.PingDaily.record_dau({(self.CHANNEL, day, 163): 5.0}, {day}), {})
         self.assertEqual(models.PingDaily.days(self.CHANNEL, day, day + timedelta(days=5)), {
             day: _day_row(163, 100.0, a=[3, 2, 6.0, 14.0]),
-            day + timedelta(days=1): _day_row(163, 9.0)})
+            day + timedelta(days=1): _day_row(163, None)})
         self.assertEqual(models.PingDaily.days(self.CHANNEL, day + timedelta(days=2),
                                                day + timedelta(days=5)), {})
 

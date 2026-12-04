@@ -12,6 +12,7 @@ import base64
 import math
 import re
 import time
+from collections import Counter
 from datetime import date, timedelta
 
 from urllib3.util import Timeout
@@ -21,6 +22,7 @@ from crashclouseau.logger import logger
 
 _CHANNELS = ("nightly", "beta", "release")
 _DESKTOP_OS = "('Windows', 'Mac', 'Linux')"
+_SITE = "https://crash-pings.mozilla.org"
 _POLL_S = 2
 _CACHE: dict = {}
 _CACHE_TTL_S = 3600
@@ -183,24 +185,129 @@ FROM (SELECT *, COUNT(*) OVER (PARTITION BY doc) AS seen
     return out if out and out["sampled"] else None
 
 
-def ingested_majors(channel, start, end):
-    """Return ``{date: major}`` the ingester sampled on ``channel``, or ``None`` on failure."""
-    if channel not in _CHANNELS or end < start:
-        return None
-
+def stratum_counts(day):
+    """Return desktop population counts by stratum, or None on a failed read."""
     def compute():
-        sql = """SELECT date, MAX(version) AS version
+        sql = """SELECT channel, version, os, process_type, utility_actor, count
 FROM `moz-fx-data-shared-prod.crash_ping_ingest_external.ingest_config`
-WHERE channel = '{channel}' AND os IN {os} AND date BETWEEN '{start}' AND '{end}'
-GROUP BY date""".format(channel=channel, os=_DESKTOP_OS, start=start.isoformat(),
-                        end=end.isoformat())
-        rows = query(sql)
+WHERE date = '{day}' AND os IN {os}""".format(day=day.isoformat(), os=_DESKTOP_OS)
+        rows = query(sql, max_age=86400)
         if rows is None:
             return None
-        return {date.fromisoformat(str(r["date"])[:10]): int(r["version"])
-                for r in rows if r.get("date") and r.get("version") is not None}
+        return {(r["channel"], int(r["version"]), r["os"], r["process_type"],
+                 r["utility_actor"]): int(r["count"] or 0) for r in rows}
 
-    return _cached(("majors", channel, start, end), compute)
+    return _cached(("strata", day), compute)
+
+
+def _site_column(raw, name):
+    column = raw.get(name)
+    if isinstance(column, dict):
+        strings = column["strings"]
+        return [None if v is None else strings[v] for v in column["values"]]
+    return column
+
+
+def site_pairs(day, timeout_s=120, signatures=None):
+    """Return channel majors and weighted (signature, client) pairs for a day.
+
+    Limit pairs to signatures when supplied. Use (None, crash ID) as the
+    client key for an unidentified client.
+    Divide stratum weights by the number of sampled rows for the crash.
+    This can differ from _sample_ctes when a multi-actor crash appears in
+    only some of its strata. Return None if the read fails.
+    """
+    try:
+        response = net.get("{}/ping_data/{}".format(_SITE, day.isoformat()), timeout=timeout_s)
+        if response.status_code != 200:
+            logger.info("crashpings: %s not on the site yet (%s)", day, response.status_code)
+            return None
+        raw = response.json()
+    except Exception:
+        logger.warning("crashpings: cannot read the site's pings of %s", day, exc_info=True)
+        return None
+    counts = stratum_counts(day)
+    if counts is None:
+        return None
+    try:
+        cols = {k: _site_column(raw, k) for k in (
+            "channel", "process", "ipc_actor", "clientid", "crashid", "version", "os",
+            "signature")}
+    except (KeyError, IndexError, TypeError):
+        logger.warning("crashpings: unexpected site data for %s", day, exc_info=True)
+        return None
+    actors = {key[4] for key in counts if key[4]}
+    keys = []
+    for i in range(len(cols["crashid"])):
+        found = re.match(r"\d+", str(cols["version"][i] or ""))
+        actor = cols["ipc_actor"][i]
+        keys.append((cols["channel"][i], int(found.group()) if found else None, cols["os"][i],
+                     cols["process"][i], actor if actor in actors else None))
+    sampled = Counter(keys)
+    rows_of = Counter(cols["crashid"])
+    counted = set()
+    out = {}
+    for i, key in enumerate(keys):
+        if key not in counts or key[0] not in _CHANNELS:
+            continue
+        channel = out.setdefault(key[0], {"major": key[1], "pairs": {}})
+        signature = cols["signature"][i]
+        # Postgres JSONB rejects NUL.
+        if isinstance(signature, str):
+            signature = signature.replace("\x00", "")
+        if signatures is not None and signature not in signatures:
+            continue
+        crash = cols["crashid"][i]
+        rows = rows_of[crash]
+        pair = channel["pairs"].setdefault(
+            (signature, cols["clientid"][i] or (None, crash)), [0, 0.0])
+        if rows == 1:
+            pair[0] += 1
+        elif (signature, crash) not in counted:
+            # A ping sampled in several actor strata is one crash.
+            counted.add((signature, crash))
+            pair[0] += 1
+        pair[1] += counts[key] / sampled[key] / rows
+    return out
+
+
+def pair_rates(pairs_by_day, min_units=1):
+    """Sum ``site_pairs`` pairs over days into ``{signature: [units, clients, est, var]}``.
+
+    A client's pings over all the days form one cluster: repeat crashes from one client widen
+    the spread. A ping without a client ID, keyed ``(None, crash ID)``, is its own cluster but
+    not a client."""
+    clients = {}
+    for pairs in pairs_by_day:
+        for key, (n, w) in pairs.items():
+            acc = clients.setdefault(key, [0, 0.0])
+            acc[0] += n
+            acc[1] += w
+    out = {}
+    for (signature, client), (n, w) in clients.items():
+        acc = out.setdefault(signature, [0, 0, 0.0, 0.0])
+        acc[0] += n
+        acc[1] += not isinstance(client, tuple)
+        acc[2] += w
+        acc[3] += w * w
+    return {s: v for s, v in out.items() if v[0] >= min_units}
+
+
+def daily_dau(days):
+    """Return DAU by (channel, day, major), or None on a failed read."""
+    if not days:
+        return {}
+    sql = """SELECT submission_date AS date, LOWER(channel) AS channel, app_version_major AS major,
+  SUM(dau) AS dau
+FROM `moz-fx-data-shared-prod.firefox_desktop.active_users_aggregates`
+WHERE submission_date IN ({days})
+  AND LOWER(channel) IN ('nightly', 'beta', 'release')
+GROUP BY 1, 2, 3""".format(days=", ".join("'{}'".format(d.isoformat()) for d in sorted(days)))
+    rows = query(sql, max_age=0)
+    if rows is None:
+        return None
+    return {(r["channel"], date.fromisoformat(str(r["date"])[:10]), int(r["major"])):
+            float(r["dau"] or 0) for r in rows if r.get("major") is not None}
 
 
 def major_rates(channel, major, start, end, min_units=3):
@@ -253,54 +360,6 @@ SELECT * FROM by_signature CROSS JOIN exposure""".format(
 
     key_major = None if major is None else int(major)
     return _cached(("major", channel, key_major, start, end, int(min_units)), compute)
-
-
-def daily_rates(channel, start, end):
-    """Return ``{day: {major, dau, signatures}}`` for each ingested day on ``[start, end]``.
-
-    Signatures map to ``[units, clients, est, var]`` with ``major_rates``'s clustering, one day
-    at a time. ``dau`` is ``None`` without DAU for the day's major. ``None`` on a failed read."""
-    if channel not in _CHANNELS or end < start:
-        return None
-    sql = """WITH {ctes},
-dau AS (
-  SELECT a.submission_date AS date, SUM(a.dau) AS n_dau
-  FROM `moz-fx-data-shared-prod.firefox_desktop.active_users_aggregates` AS a
-  JOIN (SELECT DISTINCT date, version FROM cfg) AS v
-    ON v.date = a.submission_date AND v.version = a.app_version_major
-  WHERE LOWER(a.channel) = '{channel}' AND a.submission_date BETWEEN '{start}' AND '{end}'
-  GROUP BY 1 HAVING SUM(a.dau) > 0),
-by_client AS (
-  SELECT signature, date, cid, COUNT(DISTINCT doc) AS n, SUM(w) AS w
-  FROM s GROUP BY signature, date, cid, CASE WHEN cid IS NULL THEN doc END),
-by_signature AS (
-  SELECT signature, date, SUM(n) AS units, COUNT(DISTINCT cid) AS clients,
-    SUM(w) AS est, SUM(w * w) AS var
-  FROM by_client GROUP BY 1, 2)
-SELECT signature, CAST(date AS STRING) AS date, units, clients, est, var,
-  NULL AS major, NULL AS n_dau
-FROM by_signature
-UNION ALL
-SELECT NULL, CAST(v.date AS STRING), NULL, NULL, NULL, NULL, v.version, dau.n_dau
-FROM (SELECT DISTINCT date, version FROM cfg) AS v LEFT JOIN dau USING (date)""".format(
-        ctes=_sample_ctes(channel, None, start, end), channel=channel,
-        start=start.isoformat(), end=end.isoformat())
-    rows = query(sql)
-    if rows is None:
-        return None
-    out = {}
-    for r in rows:
-        if r.get("signature") is None and r.get("major") is not None:
-            dau = r.get("n_dau")
-            out.setdefault(date.fromisoformat(str(r["date"])[:10]), {"signatures": {}}).update(
-                major=int(r["major"]), dau=float(dau) if dau else None)
-    for r in rows:
-        day = date.fromisoformat(str(r["date"])[:10])
-        if r.get("signature") and day in out:
-            out[day]["signatures"][r["signature"]] = [
-                int(r["units"] or 0), int(r["clients"] or 0), float(r["est"] or 0),
-                float(r["var"] or 0)]
-    return out
 
 
 def sum_days(days, min_units=3):
