@@ -354,7 +354,8 @@ def ping_sentence(pings):
     lead = "Crash pings, which Firefox sends whether or not the crash report is submitted,"
     clients = pings.get("clients") or 0
     client_count = "{:,} client{}".format(clients, "" if clients == 1 else "s")
-    if (pings.get("max_weight") or 0) > 1.0:
+    # Extrapolated: a sampled stratum, or a multi-actor ping missing from one of its strata.
+    if (pings.get("max_weight") or 0) > 1.0 or pings.get("partial"):
         return ("{} put this signature at about {:,} crashes on {} {} (estimated from a sample "
                 "of {:,} pings from {}).".format(
                     lead, crashpings.round_estimate(pings.get("est")), where, when,

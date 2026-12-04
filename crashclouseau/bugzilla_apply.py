@@ -3323,24 +3323,8 @@ def passes_local_filing_gates(uuid, uuid_info, dossier, verdict, confidence):
 
     The orchestrator follows this with ``autofile_bug(dry_run=True)`` for the remaining
     checks. ``TestLocalFilingGates`` checks agreement with the filer's local gates."""
-    channel = uuid_info.get("channel")
-    product = uuid_info.get("product")
-    if config.autofile_product_held(product):
-        return False
-    if models.Dossier.run_options(uuid).get("autofile") is False:
-        return False
-    cfg = config.get_agent_autofile(channel, product=product)
-    if not (config.autofile_product_declared(product)
-            and config.autofile_channel_declared(channel) and cfg["enabled"]):
-        return False
-    if skipped_regressor(((dossier or {}).get("candidate") or {}).get("bug")):
-        return False
-    if not (verdict in cfg["verdicts"]
-            and confidence is not None and confidence >= cfg["min_confidence"]):
-        return False
-    if ((dossier or {}).get("corroborations") or {}).get("offstack_observe_only"):
-        return False
-    if _is_unsymbolicated(uuid_info.get("signature")):
+    decline, cfg = _early_decline(uuid, uuid_info, dossier, verdict, confidence)
+    if decline is not None or not _fileable_verdict(cfg, verdict, confidence):
         return False
     if models.Dossier.already_filed(uuid):
         return False
@@ -3348,7 +3332,9 @@ def passes_local_filing_gates(uuid, uuid_info, dossier, verdict, confidence):
     if cap is not None:
         since = datetime.now(timezone.utc) - timedelta(days=1)
         try:
-            if models.Dossier.filed_bugs_since(since, channel=channel, product=product) >= cap:
+            if models.Dossier.filed_bugs_since(
+                since, channel=uuid_info.get("channel"), product=uuid_info.get("product")
+            ) >= cap:
                 return False
         except Exception:                                   # pragma: no cover - defensive
             return False
@@ -3471,9 +3457,15 @@ def autofile_bug(uuid, uuid_info, stack, dossier, verdict, confidence, dry_run=F
                              floor_waiver=floor_waiver)
     from crashclouseau import report_bug
 
-    # Prefetch outside the filing lock, budgeting from time above the default lock wait.
+    # The cheap checks come first: a decline must not wait minutes on STMO.
+    decline, cfg = _early_decline(uuid, uuid_info, dossier, verdict, confidence)
+    if decline is not None:
+        return decline
+    # Prefetch outside the filing lock, budgeting from time above the default lock wait, and
+    # only for a verdict that can file. An incomplete-fix filing on another verdict goes
+    # without the ping sentence.
     spare = None if lock_wait is None else lock_wait - _FILING_LOCK_WAIT_S
-    if spare is None or spare >= _PING_PREFETCH_MIN_S:
+    if _fileable_verdict(cfg, verdict, confidence) and (spare is None or spare >= _PING_PREFETCH_MIN_S):
         started = time.monotonic()
         report_bug.prefetch_ping_counts(uuid, uuid_info, timeout_s=spare)
         if lock_wait is not None:
@@ -3482,109 +3474,79 @@ def autofile_bug(uuid, uuid_info, stack, dossier, verdict, confidence, dry_run=F
         if not held:
             return {"filed": False, "skipped": FILING_LOCK_BUSY.format(filing_lock_wait(lock_wait))}
         return _autofile_bug(uuid, uuid_info, stack, dossier, verdict, confidence,
-                             floor_waiver=floor_waiver)
+                             floor_waiver=floor_waiver, checked=cfg)
 
 
-def _autofile_bug(uuid, uuid_info, stack, dossier, verdict, confidence, floor_waiver=None,
-                  *, planning=False):
-    """Run filing checks and writes, subject to the dry-run context."""
+def _filing_disabled_for_run(channel):
+    return {"filed": False, "channel": channel,
+            "skipped": "filing disabled for this run (triggered with file_bug: false)"}
+
+
+def _fileable_verdict(cfg, verdict, confidence):
+    return verdict in cfg["verdicts"] and confidence is not None and confidence >= cfg["min_confidence"]
+
+
+def _early_decline(uuid, uuid_info, dossier, verdict, confidence):
+    """Run the filer's cheap checks (holds, configuration, verdict and suppressions).
+
+    Return ``(decline, cfg)``: the decline, or ``None`` with the channel's autofile policy."""
     channel = uuid_info.get("channel")
     product = uuid_info.get("product")
-    # THE PRODUCT HOLD OUTRANKS EVERYTHING, the operator's per-run instruction included. Fenix
-    # ships triaged with its filing held (`agent.autofile.products.Fenix.enabled: false`,
-    # plans/16 D4) and the hold has to bind a `POST /api/tasks/trigger` with `file_bug: true`
-    # as much as the sweep: `run_options` is read right below because `file_bug: false` must
-    # beat an armed channel, so a hold placed after that read would be one HTTP call away from
-    # a bug in `Firefox for Android` in a reader's eyes -- a `True` there is only "no
-    # instruction", but the ORDER is what gets checked, so the hold comes first. Its string is
-    # distinct from "autofile disabled" so `orchestrator._autofile` RECORDS the decline: a
-    # week of held Fenix verdicts at the filing rung is the number the arm decision needs, and
-    # a hold that leaves no trace measures nothing (beta's hold was the same instrument).
+    # Product holds take precedence over per-run options. Keep distinct decline reasons
+    # so the task view can show held products and channels.
     if config.autofile_product_held(product):
         return {"filed": False, "channel": channel, "product": product,
-                "skipped": "autofile held for product {!r} (triage-only)".format(product)}
-    # THE OPERATOR'S INSTRUCTION FOR THIS CRASH comes next: a run triggered through
-    # `/api/tasks/trigger` with `file_bug: false` writes nothing whatever the channel's policy
-    # says, and this is the reason its Bug column should carry. Sticky on the dossier, so the
-    # reaper's re-run and a retrigger click honour it too (`Dossier._STICKY_PAYLOAD_KEYS`).
+                "skipped": "autofile held for product {!r} (triage-only)".format(product)}, None
     if models.Dossier.run_options(uuid).get("autofile") is False:
-        return {"filed": False, "channel": channel,
-                "skipped": "filing disabled for this run (triggered with file_bug: false)"}
-    # The crash's own channel AND product: `product=None` is byte-identical to the one-argument
-    # call, and a product overlay may one day tighten a channel's policy (`daily_cap`, `skip`)
-    # the day Fenix is armed -- read now so arming is a config edit, not a code edit.
-    cfg = config.get_agent_autofile(channel, product=product)
-    # THE PRODUCT GATE, and it fails CLOSED like the channel gate under it: a product nobody
-    # has DECIDED about -- Focus the day it is ingested, or a `uuid_info` with no product at
-    # all -- files nothing. It is needed even with the hold above because Fenix nightly and
-    # Firefox nightly share the channel label: `autofile_channel_declared("nightly")` says yes
-    # to a Fenix dossier, so without a product predicate any new product would inherit
-    # nightly's ARMED policy by default (`config.autofile_product_declared`).
+        return _filing_disabled_for_run(channel), None
+
+    # Require explicit filing settings for both the product and the channel.
     if not config.autofile_product_declared(product):
         return {"filed": False, "channel": channel, "product": product,
-                "skipped": "product {!r} has no autofile configuration".format(product)}
-    # THE CHANNEL GATE, and it fails CLOSED. `get_agent_channels()` inside `enqueue_agent` was
-    # the ONLY thing keeping filing nightly-only -- and `enqueue_agent(..., force=True)` bypasses
-    # it by design, which is precisely what `retrigger_agent` (a tasks.html click, and a BULK
-    # retrigger) calls. With `AUTOFILE_BUGS=1` live in prod, the day `INGEST_CHANNELS` gained a
-    # channel -- no deploy, no code change -- one retrigger would have filed on it under
-    # nightly's rules, `comment_on_existing: comment`, i.e. a comment on somebody's open bug.
-    #
-    # A channel with no `agent.autofile.channels.<ch>` entry and no explicit `enabled` files
-    # NOTHING, in the same direction as every other gate in this function.
+                "skipped": "product {!r} has no autofile configuration".format(product)}, None
     if not config.autofile_channel_declared(channel):
         return {"filed": False,
-                "skipped": "channel {!r} has no autofile configuration".format(channel)}
+                "skipped": "channel {!r} has no autofile configuration".format(channel)}, None
+    cfg = config.get_agent_autofile(channel, product=product)
     if not cfg["enabled"]:
-        # TWO DIFFERENT SILENCES, and only one of them is worth hearing about. The global
-        # switch being off is the ordinary observe-only state, so `_maybe_autofile` suppresses
-        # that log line — otherwise every run on every channel prints one. A channel held by
-        # an explicit `channels.<ch>.enabled: false` is a DECISION about that channel, and it
-        # is the whole instrument of plan #18's Phase 4 ("beta triaged, beta filing held"):
-        # a hold that leaves no trace cannot tell anyone how much it would have filed, which
-        # makes the phase measure nothing. Distinguished by the STRING, because that is what
-        # the caller keys on.
         if config.autofile_channel_held(channel):
             return {"filed": False, "channel": channel,
-                    "skipped": "autofile held for channel {!r} (triage-only)".format(channel)}
-        return {"filed": False, "skipped": "autofile disabled"}
+                    "skipped": "autofile held for channel {!r} (triage-only)".format(channel)}, None
+        return {"filed": False, "skipped": "autofile disabled"}, None
     excluded = skipped_regressor(((dossier or {}).get("candidate") or {}).get("bug"))
     if excluded:
-        return {"filed": False, "channel": channel, "skipped": _SKIPPED_REGRESSOR.format(excluded)}
-    # TWO REASONS TO FILE, and the verdict is only the first. The second — a bug on this
-    # signature whose fix is already in this build — is checked LATER (it costs a BMO request),
-    # after every cheap gate below has had its chance to stop the run for free.
-    over_floor = confidence is not None and confidence >= cfg["min_confidence"]
-    fileable = bool(verdict in cfg["verdicts"] and over_floor)
-    # A DELIBERATE SUPPRESSION OUTRANKS THE SECOND REASON, and is checked before every other
-    # gate so its message is the one the reader gets. Each `suppression`-kind flag in
-    # `corroborations.REGISTRY` turned the verdict into an abstain for a reason about THIS
-    # CRASH rather than about the verdict's strength: a probable hardware bit flip, a
-    # misbehaving machine, a candidate that is a backout, a mechanism compiled out of this
-    # build. None of those become worth filing because a bug on the signature was fixed once.
-    # This is the one place a suppressed run could reach a Bugzilla write, because the second
-    # reason does not read the verdict at all.
-    if not fileable:
+        return {"filed": False, "channel": channel,
+                "skipped": _SKIPPED_REGRESSOR.format(excluded)}, None
+
+    # An incomplete fix can qualify without a fileable verdict, provided there is no suppression.
+    if not _fileable_verdict(cfg, verdict, confidence):
         suppressed = _suppressions(dossier)
         if suppressed:
             return {"filed": False,
-                    "skipped": "suppressed by {}".format(", ".join(suppressed))}
+                    "skipped": "suppressed by {}".format(", ".join(suppressed))}, None
+    if ((dossier or {}).get("corroborations") or {}).get("offstack_observe_only"):
+        return {"filed": False, "skipped": "off-stack run is observe-only"}, None
+    signature = uuid_info.get("signature")
+    if _is_unsymbolicated(signature):
+        return {"filed": False, "skipped": "signature is unsymbolicated ({})".format(signature)}, None
+    return None, cfg
 
-    # OFF-STACK OBSERVE-ONLY. `_apply_offstack_observe_only` empties `result.actions`
-    # precisely to "SUPPRESS any outward action" while the off-stack canary's calibration is
-    # being watched. This filer does not read `result.actions` — it builds its own payload —
-    # so without this check it walks straight through that suppression. 14 of the 66 rung-70
-    # verdicts in the last 30 days carry the flag, i.e. ~1 filed bug in 5.
-    if (dossier or {}).get("corroborations", {}).get("offstack_observe_only"):
-        return {"filed": False, "skipped": "off-stack run is observe-only"}
 
-    # An unsymbolicated signature is a bare address: "@0xe2ba40f948". Filing it produces a
-    # bug titled "Crash in [@ @0xe2ba40f948]" whose `cf_crash_signature` matches nothing and
-    # dedupes against nothing, because the address differs per crash — and if no frame
-    # resolves to code, nothing ties the crash to the candidate anyway.
-    if _is_unsymbolicated(uuid_info.get("signature")):
-        return {"filed": False, "skipped": "signature is unsymbolicated ({})".format(
-            uuid_info.get("signature"))}
+def _autofile_bug(uuid, uuid_info, stack, dossier, verdict, confidence, floor_waiver=None,
+                  *, planning=False, checked=None):
+    """Run filing checks and writes, subject to the dry-run context.
+
+    ``checked`` is the policy ``_early_decline`` already returned for this crash."""
+    cfg = checked
+    if cfg is None:
+        decline, cfg = _early_decline(uuid, uuid_info, dossier, verdict, confidence)
+        if decline is not None:
+            return decline
+    elif models.Dossier.run_options(uuid).get("autofile") is False:
+        # An operator can say ``file_bug: false`` during the prefetch or the lock wait.
+        return _filing_disabled_for_run(uuid_info.get("channel"))
+    channel, product = uuid_info.get("channel"), uuid_info.get("product")
+    fileable = _fileable_verdict(cfg, verdict, confidence)
 
     prior = models.Dossier.already_filed(uuid)
     if prior:

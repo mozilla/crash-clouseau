@@ -105,29 +105,45 @@ def _cached(key, compute, cached_only=False):
 
 
 def _sample_ctes(channel, major, start, end):
-    """Weight sample rows by their stratum's population divided by its sample size."""
+    """Weight sample rows by their stratum's population divided by its sample size.
+
+    A utility ping with several stratified actors sits in one stratum per actor, each counted
+    and sampled on its own; dividing its weight by that count keeps the estimate unbiased.
+    ``rw`` is the stratum's weight alone and ``m`` the ping's stratum count: a count is exact
+    only when every row has ``rw`` 1 and every ping shows in all of its ``m`` strata."""
     return """
 cfg AS (
-  SELECT id, date, count AS total
+  SELECT id, date, count AS total, utility_actor
   FROM `moz-fx-data-shared-prod.crash_ping_ingest_external.ingest_config`
   WHERE channel = '{channel}' AND version = {major} AND os IN {os}
     AND date BETWEEN '{start}' AND '{end}'),
+actors_by_day AS (
+  SELECT date, ARRAY_AGG(DISTINCT utility_actor) AS actors
+  FROM cfg WHERE utility_actor IS NOT NULL GROUP BY date),
 io AS (
   SELECT document_id, signature, config_id, DATE(submission_timestamp) AS date
   FROM `moz-fx-data-shared-prod.crash_ping_ingest_external.ingest_output`
   WHERE DATE(submission_timestamp) BETWEEN '{start}' AND '{end}'),
 k AS (SELECT config_id, date, COUNT(*) AS sampled FROM io GROUP BY 1, 2),
 p AS (
-  SELECT document_id, client_info.client_id AS cid, crash_app_build AS build
+  SELECT document_id, client_info.client_id AS cid, crash_app_build AS build,
+    metrics.string_list.crash_utility_actors_name AS actors
   FROM `moz-fx-data-shared-prod.telemetry.firefox_crashes`
   WHERE DATE(submission_timestamp) BETWEEN '{start}' AND '{end}' AND normalized_app_id IS NULL),
-s AS (
+weighted AS (
   SELECT io.document_id AS doc, io.signature, io.date, p.cid, p.build,
-    cfg.total / k.sampled AS w
+    cfg.total / k.sampled AS rw,
+    IF(cfg.utility_actor IS NULL, 1, GREATEST(1, (
+      SELECT COUNT(DISTINCT actor)
+      FROM UNNEST(p.actors) AS actor
+      WHERE actor IN UNNEST(actors_by_day.actors)
+    ))) AS m
   FROM io
   JOIN cfg ON cfg.id = io.config_id AND cfg.date = io.date
   JOIN k ON k.config_id = io.config_id AND k.date = io.date
-  LEFT JOIN p USING (document_id))""".format(
+  LEFT JOIN p USING (document_id)
+  LEFT JOIN actors_by_day ON actors_by_day.date = io.date),
+s AS (SELECT *, rw / m AS w FROM weighted)""".format(
         channel=channel, major=int(major), os=_DESKTOP_OS, start=start.isoformat(),
         end=end.isoformat())
 
@@ -143,9 +159,11 @@ def signature_counts(signature, channel, major, buildid, start, end, cached_only
 
     def compute():
         sql = """WITH {ctes}
-SELECT COUNT(*) AS sampled, SUM(w) AS est, COUNT(DISTINCT cid) AS clients,
-  MIN(date) AS first_day, MAX(date) AS last_day, MAX(w) AS max_weight
-FROM s WHERE signature = {sig} AND build >= '{buildid}'""".format(
+SELECT COUNT(DISTINCT doc) AS sampled, SUM(w) AS est, COUNT(DISTINCT cid) AS clients,
+  MIN(date) AS first_day, MAX(date) AS last_day, MAX(rw) AS max_weight,
+  COUNT(DISTINCT CASE WHEN seen < m THEN doc END) AS partial
+FROM (SELECT *, COUNT(*) OVER (PARTITION BY doc) AS seen
+      FROM s WHERE signature = {sig} AND build >= '{buildid}')""".format(
             ctes=_sample_ctes(channel, major, start, end), sig=_literal(signature), buildid=buildid)
         rows = query(sql, timeout_s=timeout_s)
         if rows is None:
@@ -154,7 +172,8 @@ FROM s WHERE signature = {sig} AND build >= '{buildid}'""".format(
         return {"sampled": int(row.get("sampled") or 0), "est": float(row.get("est") or 0),
                 "clients": int(row.get("clients") or 0),
                 "first_day": row.get("first_day"), "last_day": row.get("last_day"),
-                "max_weight": float(row.get("max_weight") or 0)}
+                "max_weight": float(row.get("max_weight") or 0),
+                "partial": int(row.get("partial") or 0)}
 
     out = _cached(("sig", signature, channel, int(major), buildid, start, end), compute,
                   cached_only)
@@ -183,7 +202,7 @@ exposure AS (
     MIN(date) AS first_day, MAX(date) AS last_day
   FROM days),
 by_client AS (
-  SELECT signature, cid, COUNT(*) AS n, SUM(w) AS w
+  SELECT signature, cid, COUNT(DISTINCT doc) AS n, SUM(w) AS w
   FROM s WHERE date IN (SELECT date FROM days)
   GROUP BY signature, cid, CASE WHEN cid IS NULL THEN doc END),
 by_signature AS (

@@ -46,6 +46,11 @@ class PingSentenceTest(unittest.TestCase):
         self.assertIn("about 38 crashes", report_bug.ping_sentence(
             dict(FULL, est=38.48, max_weight=1.04)))
 
+    def test_a_multi_actor_ping_missing_a_stratum_is_an_estimate(self):
+        # Fully sampled rows, but a ping absent from its second stratum: not an exact count.
+        sentence = report_bug.ping_sentence(dict(FULL, est=2.0, max_weight=1.0, partial=4))
+        self.assertIn("put this signature at about 2 crashes", sentence)
+
     def test_follows_the_socorro_sentence(self):
         s = report_bug.build_stats_sentence(True, {"count": 2, "installs": 2, "pings": WEIGHTED},
                                             INFO)
@@ -120,22 +125,56 @@ class PreviewTest(unittest.TestCase):
 
 class PrefetchTest(unittest.TestCase):
     def setUp(self):
-        self.calls = mock.Mock()
+        policy = {"enabled": True, "verdicts": ["actionable", "lead"], "min_confidence": 50}
+        self.enterContext(mock.patch.object(bugzilla_apply.config, "get_agent_autofile",
+                                            return_value=policy))
+        self.enterContext(mock.patch.object(bugzilla_apply.config, "autofile_product_held",
+                                            return_value=False))
+        self.enterContext(mock.patch.object(bugzilla_apply.config, "autofile_product_declared",
+                                            return_value=True))
+        self.enterContext(mock.patch.object(bugzilla_apply.config, "autofile_channel_declared",
+                                            return_value=True))
+        dossier = bugzilla_apply.models.Dossier
+        self.options = self.enterContext(mock.patch.object(dossier, "run_options", return_value={}))
+        self.prior = self.enterContext(mock.patch.object(dossier, "already_filed",
+                                                         return_value={"bug": 123}))
         self.prefetch = self.enterContext(mock.patch.object(report_bug, "prefetch_ping_counts"))
         self.lock = self.enterContext(mock.patch.object(
             bugzilla_apply, "filing_lock", return_value=nullcontext(True)))
-        file = self.enterContext(mock.patch.object(bugzilla_apply, "_autofile_bug", return_value={}))
-        self.calls.attach_mock(self.prefetch, "prefetch")
-        self.calls.attach_mock(self.lock, "lock")
-        self.calls.attach_mock(file, "file")
 
-    def _file(self, **kwargs):
-        return bugzilla_apply.autofile_bug("u-1", INFO, {}, {}, None, 0, **kwargs)
+    def _file(self, verdict="lead", confidence=70, dossier=None, **kwargs):
+        return bugzilla_apply.autofile_bug(
+            "u-1", INFO, {}, dossier or {}, verdict, confidence, **kwargs)
+
+    def test_a_suppressed_abstain_skips_stmo_and_the_lock(self):
+        dossier = {"corroborations": {"test_case_suppressed": True}}
+        self.assertEqual(self._file("abstain", dossier=dossier)["skipped"],
+                         "suppressed by test_case_suppressed")
+        self.prefetch.assert_not_called()
+        self.lock.assert_not_called()
+
+    def assert_no_prefetch_for_verdict(self, verdict, confidence):
+        self._file(verdict, confidence)
+        self.prefetch.assert_not_called()
+        self.lock.assert_called_once()
+
+    def test_an_abstain_skips_prefetch(self):
+        self.assert_no_prefetch_for_verdict("abstain", 90)
+
+    def test_a_verdict_below_the_floor_skips_prefetch(self):
+        self.assert_no_prefetch_for_verdict("lead", 40)
+
+    def test_a_verdict_without_confidence_skips_prefetch(self):
+        self.assert_no_prefetch_for_verdict("lead", None)
 
     def test_prefetch_runs_before_the_lock(self):
+        calls = mock.Mock()
+        calls.attach_mock(self.prefetch, "prefetch")
+        calls.attach_mock(self.lock, "lock")
         self._file()
-        self.prefetch.assert_called_once_with("u-1", INFO, timeout_s=None)
-        self.assertEqual([call[0] for call in self.calls.mock_calls], ["prefetch", "lock", "file"])
+        self.assertEqual(calls.mock_calls, [
+            mock.call.prefetch("u-1", INFO, timeout_s=None), mock.call.lock(None),
+        ])
 
     def test_prefetch_spends_only_the_spare_lock_wait(self):
         with mock.patch.object(bugzilla_apply.time, "monotonic", side_effect=[100, 220]):
@@ -149,9 +188,19 @@ class PrefetchTest(unittest.TestCase):
         self.lock.assert_called_once_with(320)
 
     def test_dry_runs_do_not_read_stmo(self):
-        with mock.patch.object(bugzilla_apply, "_autofile_dry_run", return_value={}):
-            self._file(dry_run=True)
+        self._file(dry_run=True)
         self.prefetch.assert_not_called()
+        self.lock.assert_not_called()
+
+    def test_file_bug_false_set_during_prefetch_is_honoured(self):
+        def disable_filing(*args, **kwargs):
+            self.options.return_value = {"autofile": False}
+
+        self.prefetch.side_effect = disable_filing
+        self.assertEqual(self._file()["skipped"],
+                         "filing disabled for this run (triggered with file_bug: false)")
+        self.lock.assert_called_once()
+        self.prior.assert_not_called()
 
 
 if __name__ == "__main__":

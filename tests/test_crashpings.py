@@ -11,6 +11,7 @@ import base64  # noqa: E402
 import re  # noqa: E402
 import sqlite3  # noqa: E402
 import unittest  # noqa: E402
+from contextlib import closing  # noqa: E402
 from datetime import date  # noqa: E402
 from unittest import mock  # noqa: E402
 
@@ -175,6 +176,38 @@ def _major(dau_days, signatures):
         s: {"units": u, "clients": c, "est": e, "var": v} for s, (u, c, e, v) in signatures.items()}}
 
 
+class SampleTest(unittest.TestCase):
+    def setUp(self):
+        self.enterContext(mock.patch.object(crashpings, "_CACHE", {}))
+        self.db = self.enterContext(closing(sqlite3.connect(":memory:")))
+        self.db.row_factory = sqlite3.Row
+        self.db.execute("""CREATE TABLE pings (doc TEXT, signature TEXT, date TEXT,
+                        cid TEXT, build TEXT, rw REAL, m INTEGER)""")
+        self.enterContext(mock.patch.object(crashpings, "_sample_ctes",
+                                            return_value="s AS (SELECT *, rw / m AS w FROM pings)"))
+        self.enterContext(mock.patch.object(crashpings, "_literal", return_value="'s'"))
+        self.enterContext(mock.patch.object(crashpings, "query", side_effect=self._query))
+
+    def _query(self, sql, **kwargs):
+        return [dict(row) for row in self.db.execute(sql)]
+
+    def _counts(self, weights):
+        self.db.executemany(
+            "INSERT INTO pings VALUES ('d', 's', '2026-12-01', 'c', '20261117000000', ?, 2)",
+            [(weight,) for weight in weights],
+        )
+        return crashpings.signature_counts("s", "release", 161, "20261117000000",
+                                           date(2026, 11, 26), date(2026, 12, 2))
+
+    def test_a_ping_missing_one_of_its_strata_is_partial(self):
+        counts = self._counts([1])
+        self.assertEqual((counts["sampled"], counts["est"], counts["partial"]), (1, 0.5, 1))
+
+    def test_a_ping_in_all_of_its_strata_is_counted_once(self):
+        counts = self._counts([1, 1])
+        self.assertEqual((counts["sampled"], counts["est"], counts["partial"]), (1, 1, 0))
+
+
 class MajorRatesTest(unittest.TestCase):
     def setUp(self):
         self.enterContext(mock.patch.object(crashpings, "_CACHE", {}))
@@ -214,6 +247,14 @@ class MajorRatesTest(unittest.TestCase):
             "days": 1, "first_day": "2026-12-01", "last_day": "2026-12-01", "dau_days": 300,
             "signatures": {"a": {"units": 4, "clients": 1, "est": 14, "var": 66}},
         })
+
+    def test_a_ping_in_two_actor_strata_counts_once(self):
+        self.db.execute("INSERT INTO active_users VALUES ('2026-12-01', 'release', 161, 300)")
+        self.db.executemany("INSERT INTO pings VALUES (?, 'multi', '2026-12-01', ?, ?)",
+                            [("d1", "c1", 0.5), ("d1", "c1", 0.5), ("d2", "c2", 1),
+                             ("d3", "c3", 1)])
+        self.assertEqual(self._rates()["signatures"]["multi"],
+                         {"units": 3, "clients": 3, "est": 3, "var": 3})
 
     def test_no_exposure_is_none(self):
         self.assertIsNone(self._rates())

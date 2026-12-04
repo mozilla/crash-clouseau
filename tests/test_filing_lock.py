@@ -91,12 +91,22 @@ class _ExpiringRedis:
             return self.owner_locked(name) is not None
 
 
+def _pass_the_cheap_checks(case):
+    """Let ``autofile_bug`` reach the lock: these tests stub the filer behind it."""
+    policy = {"verdicts": ["actionable"], "min_confidence": 0}
+    for p in (mock.patch.object(bugzilla_apply, "_early_decline", return_value=(None, policy)),
+              mock.patch("crashclouseau.report_bug.prefetch_ping_counts")):
+        p.start()
+        case.addCleanup(p.stop)
+
+
 def _file(**kw):
     return bugzilla_apply.autofile_bug("u-1", {"signature": "S"}, {}, {}, "actionable", 70, **kw)
 
 
 class TestTheFilingLock(unittest.TestCase):
     def setUp(self):
+        _pass_the_cheap_checks(self)
         self.conn = _ExpiringRedis()
         p = mock.patch.object(worker, "conn", self.conn)
         p.start()
@@ -147,8 +157,7 @@ class TestTheFilingLock(unittest.TestCase):
         self.assertEqual(bugzilla_apply.filing_lock_wait(None), bugzilla_apply._FILING_LOCK_WAIT_S)
         self.assertEqual(bugzilla_apply.filing_lock_wait(2000), 2000)
         self.assertEqual(bugzilla_apply.filing_lock_wait(-5), 0)
-        with mock.patch.object(bugzilla_apply, "_autofile_bug", return_value={}), \
-                mock.patch("crashclouseau.report_bug.prefetch_ping_counts"):
+        with mock.patch.object(bugzilla_apply, "_autofile_bug", return_value={}):
             _file(lock_wait=2000)
         self.assertAlmostEqual(self.conn.requests[-1]["blocking_timeout"], 2000, delta=1)
 
@@ -230,6 +239,9 @@ class TestTheLeaseOutlivesItsTtl(unittest.TestCase):
 
 class TestConcurrentRunsOfOneSignature(unittest.TestCase):
     """Concurrent duplicate checks must see earlier filings."""
+
+    def setUp(self):
+        _pass_the_cheap_checks(self)
 
     def _race(self, runs=4):
         filed, results = [], []
