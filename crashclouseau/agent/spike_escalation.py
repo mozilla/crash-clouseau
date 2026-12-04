@@ -1348,6 +1348,7 @@ def build_spike_brief(esc, light=False):
         "version_step": (seed.get("version_rates") or {}).get("step"),
         "first_seen_ever": seed.get("signature_first_seen_ever"),
         "first_seen": seed.get("signature_first_seen_buildid"),
+        "first_seen_any": seed.get("signature_first_seen_any"),
         # The CHANNEL's own first-seen: what decides whether the spike is an appearance on this
         # channel and earns its `summary_prefix` (`spike_report.is_new_signature`).
         "first_seen_channel": seed.get("signature_first_seen_channel"),
@@ -2709,16 +2710,18 @@ def _period_counts(params, product, end):
 
 def _population_table(esc, signature):
     """Build the before/during population table; omit it if either read fails."""
-    spike, before, end = _spike_scopes(esc, signature)
+    during, before, end = _spike_scopes(esc, signature)
     if before is None:
         return None
     columns = []
-    for label, params in (before, spike):
+    for label, params in (before, during):
         counts = _period_counts(params, esc.product, end)
         if counts is None:
             return None
         columns.append(dict(counts, label=label))
-    return {"channel": esc.channel, "columns": columns}
+    _, during_params = during
+    return {"channel": esc.channel, "columns": columns,
+            "signatures": len(during_params["signature"])}
 
 
 def _one_host_external(esc, signature, findings, grounded):

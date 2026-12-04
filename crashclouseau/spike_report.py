@@ -10,12 +10,9 @@ differently. A culprit filing exists because a changeset was named and everythin
 that claim. A spike filing exists because of the VOLUME: the numbers come first and stand on
 their own, the investigator's analysis follows as an offer, and when that analysis grounded
 nothing it is left out rather than dressed up -- the bug is still correct without it.
-
-Every number in the spike paragraph is the one ``spikes.judge_selection`` decided on, rendered by
-the same ``spikes.describe`` the investigator's brief used, so a human and the model were shown
-the same spike.
 """
 import re
+from datetime import date
 
 from crashclouseau import config, r8, report_bug, sigage, sigtrend, spikes, utils
 
@@ -29,24 +26,20 @@ _SECTION = re.compile(
 _MAX_EVIDENCE = 8
 _MAX_LIST = 6
 _MAX_OTHER_REPORTS = 3
+_TREND_PREFIX = "Over the last week the rate reads the same way: "
 
 
 def spike_paragraph(brief):
     """**Filed because the volume spiked.** + the numbers, the rate, the version step and the
     signature's age -- the deliverable for this class of bug, in one paragraph."""
     spike = brief.get("spike") or {}
+    if spike.get("kind") == "version_step":
+        return _version_step_block(brief, spike)
     sentence = brief.get("spike_sentence") or spikes.describe(
         spike, brief.get("channel"), brief.get("build_day"), brief.get("buildid"))
     if not sentence:
         return None
-    if spike.get("kind") == "version_step":
-        head = "**Filed because this signature's crash rate rose {} {} {}.** ".format(
-            "with" if ((spike.get("onset") or {}).get("kind") == "boundary"
-                       and not (spike.get("concurrent") or {}).get("rose")) else "on",
-            spike.get("product") or brief.get("product") or "Firefox", spike.get("major"))
-    else:
-        head = "**Filed because this signature's crash volume spiked.** "
-    parts = [head + sentence]
+    parts = ["**Filed because this signature's crash volume spiked.** " + sentence]
     if spike.get("kind") == "build_day":
         window = "the loudest of the preceding build-days"
         if spike.get("history_days"):
@@ -62,9 +55,9 @@ def spike_paragraph(brief):
                     spike.get("z"), spike.get("z_min")))
     trend = brief.get("trend_sentence")
     if trend and spike.get("kind") != "rate":
-        parts.append("Over the last week the rate reads the same way: " + trend)
+        parts.append(_TREND_PREFIX + trend)
     step = (brief.get("version_step") or {})
-    if step.get("version") and spike.get("kind") != "version_step":
+    if step.get("version"):
         # A SHARE of the version's own crash reports, stepped from the version's first days
         # (`sigage.version_rates`): a count per version would read a population shift as a rate.
         parts.append("By version, {} runs at {}x the share of {} from its first days.".format(
@@ -96,33 +89,152 @@ def raptor_lake_note(brief):
 def population_table(brief):
     """Render measured before/during counts; include Raptor Lake only when present."""
     table = brief.get("population_table") or {}
-    columns = table.get("columns") or []
-    if len(columns) != 2:
+    columns = table.get("columns") or ()
+    rows = _population_rows(columns)
+    if not rows:
         return None
+    caption = "Crash-stats counts for this signature on {} when this was posted:".format(
+        table.get("channel") or "this channel")
+    headers = tuple(str(column.get("label")) for column in columns)
+    return caption + "\n\n" + _markdown_table(headers, rows)
+
+
+def _markdown_table(headers, rows):
+    width = len(headers)
+    format_row = ("| {}" + " | {}" * width + " |").format
+    lines = [f"| | {' | '.join(headers)} |", "|:---|" + ":---:|" * width]
+    lines += [format_row(*row) for row in rows]
+    return "\n".join(lines)
+
+
+def _population_rows(columns):
+    if len(columns) != 2:
+        return []
 
     def cell(col, key):
         value = col.get(key)
         if value is None:
             return "unknown"
-        text = "{:,}".format(value)
+        text = f"{value:,}"
         if key == "installs" and col.get("installs_floor"):
             return "at least " + text
-        if key in ("busiest", "raptor_lake") and col.get("reports"):
-            text += " ({:.0%})".format(value / col["reports"])
+        if key in ("busiest", "raptor_lake") and (reports := col.get("reports")):
+            return f"{text} ({value / reports:.0%})"
         return text
 
     rows = [("Reports", "reports"), ("Distinct install times", "installs"),
             ("Reports from the busiest install time", "busiest")]
-    if any(col.get("raptor_lake") for col in columns):
+    before, during = columns
+    if before.get("raptor_lake") or during.get("raptor_lake"):
         rows.append(("Reports from Intel Raptor Lake CPUs (family 6 model 183 stepping 1)",
                      "raptor_lake"))
-    caption = "Crash-stats counts for this signature on {} when this was posted:".format(
-        table.get("channel") or "this channel")
-    lines = [caption, "", "| | {} | {} |".format(columns[0].get("label"), columns[1].get("label")),
-             "|:---|:---:|:---:|"]
-    lines += ["| {} | {} | {} |".format(label, cell(columns[0], key), cell(columns[1], key))
-              for label, key in rows]
-    return "\n".join(lines)
+    return [(label, cell(before, key), cell(during, key)) for label, key in rows]
+
+
+def _version_step_block(brief, spike):
+    product = spike.get("product") or brief.get("product") or "Firefox"
+    major = spike.get("major")
+    previous = f"{product} {spike.get('from_major')}"
+    current = f"{product} {major}"
+    channel = spike.get("channel") or brief.get("channel") or "release"
+    onset_kind = (spike.get("onset") or {}).get("kind")
+    onset = spikes.onset_sentence(spike)
+    concurrent = spikes.concurrent_sentence(spike)
+    ping_only = spike.get("source") == "pings"
+    preposition = "with" if onset_kind == "boundary" and not concurrent else "on"
+    lead = [f"**Filed because this signature's crash rate rose {preposition} {current}.**"]
+    if ping_only:
+        lead.append("The rise was found in crash pings; crash reports on their own do not "
+                    "meet Clouseau's bar.")
+    if onset_kind == "later":
+        lead.append(onset)
+    if concurrent:
+        lead.append(concurrent)
+
+    rows = _version_step_report_rows(spike, ping_only)
+    notes = []
+    pings = spike.get("pings") or {}
+    if pings.get("ratio"):
+        change = f"{pings['ratio']}x (z = {pings.get('z')})"
+        rows.insert(0 if ping_only else len(rows),
+                    ("Crash pings per million daily users", pings.get("from_per_million"),
+                     pings.get("per_million"), f"**{change}**" if ping_only else change))
+        notes.append(
+            "Crash pings: Firefox sends one whether or not a crash report is submitted. "
+            f"{previous} over {pings.get('from_days')} days from {pings.get('from_first_day')}, "
+            f"{current} over {pings.get('days')} days from {pings.get('first_day')}; "
+            f"sampled from {pings.get('clients') or 0:,} clients.")
+    notes.append(
+        f"Crash reports: {current} in its first {spike.get('age')} days on {channel} "
+        f"({spike.get('window_start')} to {spike.get('window_end')}); "
+        f"{previous} from its release on {spike.get('from_release_day')} to {major}'s.")
+
+    population = brief.get("population_table") or {}
+    if population_rows := _population_rows(population.get("columns") or ()):
+        scope = ", including alternate signature spellings" if (population.get("signatures") or 1) > 1 else ""
+        rows.append((f"*When this was posted{scope}*", "", "", ""))
+        rows.extend((*row, "") for row in population_rows)
+
+    if onset_kind != "later":
+        notes.append("Onset: " + onset[0].lower() + onset[1:])
+    trend = brief.get("trend_sentence")
+    notes.extend(filter(None, (spikes.selected_version_sentence(spike),
+                               _TREND_PREFIX + trend if trend else None,
+                               _version_step_age(brief, spike, current, channel))))
+    bullets = "\n- ".join(notes)
+    details = f"<details>\n<summary>How these were measured</summary>\n\n- {bullets}\n\n</details>"
+    table = _markdown_table((previous, current, "Change"), rows)
+    return "\n\n".join((" ".join(lead), table, details))
+
+
+def _version_step_report_rows(spike, ping_only):
+    change = ""
+    if spike.get("ratio") is not None:
+        bar = "" if ping_only else f", bar {spike.get('z_min')}"
+        change = f"{spike['ratio']}x (z = {spike.get('z')}{bar})"
+        if not ping_only:
+            change = f"**{change}**"
+
+    def share(prefix):
+        installs = spikes.format_count(spike, prefix + "installs")
+        return f"{installs} of {spike.get(prefix + 'all_installs') or 0:,}"
+
+    return [
+        ("Installations with this crash, of all with a crash report", share("from_"), share(""), change),
+        ("Crash reports", spikes.format_count(spike, "from_reports"), spikes.format_count(spike, "reports"), ""),
+    ]
+
+
+def _version_step_age(brief, spike, version, channel):
+    """Measure build age from the scan's release day, independent of the sampled report."""
+    if brief.get("signature_predecessors"):
+        return signature_age_sentence(brief)
+    build = brief.get("first_seen_ever")
+    scope = "on any channel"
+    if not build:
+        build = brief.get("first_seen_any")
+        if not build:
+            build = brief.get("first_seen_channel")
+            scope = f"on {channel}"
+        scope += f" in the last {sigage.MAX_WINDOW_DAYS} days"
+
+    built, released = sigage.buildid_day(build) if build else "", spike.get("release_day")
+    if not built or not released:
+        return None
+    days = (date.fromisoformat(str(released)[:10]) - date.fromisoformat(built)).days
+    if days == 0:
+        when = "the day"
+    else:
+        n = abs(days)
+        if n >= 730:
+            span = f"{n // 365} years"
+        elif n >= 60:
+            span = f"{n // 30} months"
+        else:
+            span = "1 day" if n == 1 else f"{n} days"
+        when = f"{span} {'before' if days > 0 else 'after'}"
+    return (f"The oldest build with a report of this signature {scope} is {build}, "
+            f"built {built}, {when} {version} reached {channel}.")
 
 
 def is_new_signature(brief):
@@ -404,7 +516,9 @@ def build_spike_comment(brief, findings, *, details=None, stack=None, person=Non
         report_bug.build_frames_block(stack, details=details) if stack else None,
         _awaited_block(brief),
         spike_paragraph(brief),
-        population_table(brief),
+        # Version steps already include population counts.
+        None if (brief.get("spike") or {}).get("kind") == "version_step"
+        else population_table(brief),
         raptor_note,
         analysis,
         None if as_comment else venue_note(

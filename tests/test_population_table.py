@@ -94,6 +94,7 @@ class TestPeriodCounts(unittest.TestCase):
             table = REAL_POPULATION_TABLE(esc, "x")
         self.assertEqual([c["label"] for c in table["columns"]],
                          ["The 56 days before", "2026-11-03 to 2026-11-09"])
+        self.assertEqual(table["signatures"], 1)
         with mock.patch.object(se, "_period_counts", side_effect=[dict(BEFORE), None]):
             self.assertIsNone(REAL_POPULATION_TABLE(esc, "x"))
 

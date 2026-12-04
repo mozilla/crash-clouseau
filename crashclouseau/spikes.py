@@ -314,11 +314,11 @@ def describe(spike, channel=None, build_day=None, buildid=None):
             "{:,} installations with a crash report ({}). {} {}, from its release on "
             "{} to {}'s: {} of {:,} ({}).".format(
                 product, spike.get("major"), spike.get("age"), channel or "release",
-                spike.get("window_start"), spike.get("window_end"), _count(spike, "installs"),
-                spike.get("all_installs") or 0, _count(spike, "reports", "reports"), product,
+                spike.get("window_start"), spike.get("window_end"), format_count(spike, "installs"),
+                spike.get("all_installs") or 0, format_count(spike, "reports", "reports"), product,
                 spike.get("from_major"), spike.get("from_release_day"), spike.get("major"),
-                _count(spike, "from_installs"), spike.get("from_all_installs") or 0,
-                _count(spike, "from_reports", "reports")))
+                format_count(spike, "from_installs"), spike.get("from_all_installs") or 0,
+                format_count(spike, "from_reports", "reports")))
         pings = _ping_step_sentence(spike, product)
         ping_only = spike.get("source") == "pings"
         if spike.get("ratio") is not None:
@@ -326,7 +326,8 @@ def describe(spike, channel=None, build_day=None, buildid=None):
             reports += " That is {}x the share of installations (binomial excess z = {}{}).".format(
                 spike["ratio"], spike.get("z"), bar)
         evidence = (pings, "Crash reports: " + reports) if ping_only else (reports, pings)
-        return " ".join(s for s in (*evidence, _onset_sentence(spike)) if s)
+        return " ".join(filter(None, (*evidence, onset_sentence(spike),
+                                      selected_version_sentence(spike), concurrent_sentence(spike))))
     if spike.get("kind") == "rate":
         return (
             "{} distinct installations hit this signature in the last {} days ({} reports), "
@@ -362,13 +363,13 @@ def describe(spike, channel=None, build_day=None, buildid=None):
         spike.get("count"), spike.get("installs"), where, when, against)
 
 
-def _count(spike, key, unit=None):
+def format_count(spike, key, unit=None):
     """An explicit ``None`` denotes an unavailable count."""
     value = spike.get(key, 0)
+    text = "an unknown number" if value is None else f"{value:,}"
     if unit:
-        return "an unknown number of {}".format(unit) if value is None else "{:,} {}".format(
-            value, unit)
-    return "an unknown number" if value is None else "{:,}".format(value)
+        return f"{text} of {unit}" if value is None else f"{text} {unit}"
+    return text
 
 
 def _ping_step_sentence(spike, product):
@@ -385,27 +386,34 @@ def _ping_step_sentence(spike, product):
             pings.get("z"), pings.get("clients") or 0))
 
 
-def _onset_sentence(spike):
-    """Describe the measured onset and selected dot release without attributing a cause."""
+def onset_sentence(spike):
+    """Describe onset from daily installation shares."""
     onset = spike.get("onset") or {}
     if onset.get("kind") == "boundary":
-        sentence = "The higher share shows from its first days on {}.".format(
+        return "The higher share shows from its first days on {}.".format(
             spike.get("channel") or "release")
-    elif onset.get("kind") == "later":
-        sentence = ("The higher daily share appears from {}; a release-related cause is "
-                    "not established.".format(onset.get("day")))
-    else:
-        sentence = "The daily counts do not show whether the rise began with the release."
+    if onset.get("kind") == "later":
+        return ("The higher daily share appears from {}; a release-related cause is "
+                "not established.".format(onset.get("day")))
+    return "The daily counts do not show whether the rise began with the release."
+
+
+def selected_version_sentence(spike):
     version = spike.get("version")
     if version and version != "{}.0".format(spike.get("major")):
-        sentence += " Selected version: {}.".format(version)
+        return "Selected version: {}.".format(version)
+    return None
+
+
+def concurrent_sentence(spike):
+    """Describe a rise in the previous major's installation share during the new release window."""
     same = spike.get("concurrent") or {}
-    if same.get("rose"):
-        sentence += (" Over the same dates, {} {}'s remaining installations rose too ({}x, "
-                     "z = {}), so the rise is not specific to {}.".format(
-                         spike.get("product") or "Firefox", spike.get("from_major"),
-                         same.get("ratio"), same.get("z"), spike.get("major")))
-    return sentence
+    if not same.get("rose"):
+        return None
+    return ("Over the same dates, {} {}'s remaining installations rose too ({}x, "
+            "z = {}), so the rise is not specific to {}.".format(
+                spike.get("product") or "Firefox", spike.get("from_major"),
+                same.get("ratio"), same.get("z"), spike.get("major")))
 
 
 _UPSTREAM = {"release": "beta"}

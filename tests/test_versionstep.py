@@ -288,9 +288,16 @@ def _result():
                        "from_reports": 522, "ratio": 1.57, "z": 6.1}]}
 
 
+def _step_facts(fire=None, **changes):
+    result = _result()
+    if fire is None:
+        fire = result["fires"][0]
+    return versionstep.spike_facts(result, dict(fire, **changes), CFG)
+
+
 class TestTheText(unittest.TestCase):
     def test_the_sentence_and_the_heading(self):
-        spike = versionstep.spike_facts(_result(), _result()["fires"][0], CFG)
+        spike = _step_facts()
         self.assertEqual((spike["window_start"], spike["window_end"]),
                          ("2026-09-29", "2026-10-05"))
         sentence = spikes.describe(spike, "release")
@@ -308,30 +315,35 @@ class TestTheText(unittest.TestCase):
              "product": "Firefox",
              "version_step": {"version": "157.0", "ratio": 3.1, "from_version": "156.0.1"}})
         self.assertTrue(paragraph.startswith(
-            "**Filed because this signature's crash rate rose with Firefox 157.** Firefox 157,"))
-        self.assertIn("The higher share shows from its first days", paragraph)
+            "**Filed because this signature's crash rate rose with Firefox 157.**\n\n"))
+        self.assertIn("| Installations with this crash, of all with a crash report | "
+                      "507 of 165,000 | 241 of 50,000 | **1.57x (z = 6.1, bar 3.62)** |",
+                      paragraph)
+        self.assertIn("| Crash reports | 522 | 812 |  |", paragraph)
+        details = paragraph.index("<details>")
+        self.assertGreater(paragraph.index("Onset: the higher share shows from its first days"),
+                           details)
         # Avoid repeating the separate per-version summary.
         self.assertNotIn("By version", paragraph)
 
     def test_a_dot_release_carrier_is_named(self):
-        fire = dict(_result()["fires"][0], onset={"kind": "later", "day": "2026-10-08"},
-                    version="157.0.1")
-        sentence = spikes.describe(versionstep.spike_facts(_result(), fire, CFG), "release")
+        onset = {"kind": "later", "day": "2026-10-08"}
+        sentence = spikes.describe(_step_facts(onset=onset, version="157.0.1"), "release")
         self.assertTrue(sentence.endswith("not established. Selected version: 157.0.1."))
-        fire["version"] = "157.0"
-        sentence = spikes.describe(versionstep.spike_facts(_result(), fire, CFG), "release")
+        sentence = spikes.describe(_step_facts(onset=onset, version="157.0"), "release")
         self.assertNotIn("Selected version:", sentence)
 
     def test_a_later_onset_does_not_claim_the_release(self):
-        fire = dict(_result()["fires"][0], onset={"kind": "later", "day": "2026-10-03"})
-        spike = versionstep.spike_facts(_result(), fire, CFG)
+        spike = _step_facts(onset={"kind": "later", "day": "2026-10-03"})
         sentence = spikes.describe(spike, "release")
         self.assertTrue(sentence.endswith(
             "The higher daily share appears from 2026-10-03; a release-related cause is "
             "not established."))
         paragraph = spike_report.spike_paragraph({"spike": spike, "spike_sentence": sentence})
         self.assertTrue(paragraph.startswith(
-            "**Filed because this signature's crash rate rose on Firefox 157.**"))
+            "**Filed because this signature's crash rate rose on Firefox 157.** The higher daily "
+            "share appears from 2026-10-03; a release-related cause is not established.\n\n"))
+        self.assertNotIn("Onset:", paragraph)
         text = spike_agent._user_prompt({"signature": SIG, "channel": "release", "spike": spike,
                                          "spike_sentence": sentence})
         self.assertIn("The higher daily share appears from 2026-10-03; its cause is unresolved.", text)
@@ -340,15 +352,16 @@ class TestTheText(unittest.TestCase):
 
     def test_a_rise_on_the_previous_major_too_is_not_the_release(self):
         same = {"installs": 50, "all_installs": 30687, "ratio": 1.72, "z": 3.24, "rose": True}
-        fire = dict(_result()["fires"][0], onset={"kind": "boundary"}, concurrent=same)
-        spike = versionstep.spike_facts(_result(), fire, CFG)
+        spike = _step_facts(onset={"kind": "boundary"}, concurrent=same)
         sentence = spikes.describe(spike, "release")
         self.assertTrue(sentence.endswith(
             "Over the same dates, Firefox 156's remaining installations rose too (1.72x, "
             "z = 3.24), so the rise is not specific to 157."))
         paragraph = spike_report.spike_paragraph({"spike": spike, "spike_sentence": sentence})
         self.assertTrue(paragraph.startswith(
-            "**Filed because this signature's crash rate rose on Firefox 157.**"))
+            "**Filed because this signature's crash rate rose on Firefox 157.** Over the same "
+            "dates, Firefox 156's remaining installations rose too"))
+        self.assertLess(paragraph.index("not specific to 157"), paragraph.index("| |"))
         text = spike_agent._user_prompt({"signature": SIG, "channel": "release", "spike": spike,
                                          "spike_sentence": sentence})
         self.assertIn("show 1.72x its own release period (z=3.24): the rise is not specific to "
@@ -356,8 +369,7 @@ class TestTheText(unittest.TestCase):
 
     def test_a_flat_previous_major_is_stated_without_the_hint(self):
         same = {"installs": 123, "all_installs": 40000, "ratio": 1.0, "z": 0.0, "rose": False}
-        fire = dict(_result()["fires"][0], onset={"kind": "boundary"}, concurrent=same)
-        spike = versionstep.spike_facts(_result(), fire, CFG)
+        spike = _step_facts(onset={"kind": "boundary"}, concurrent=same)
         sentence = spikes.describe(spike, "release")
         self.assertNotIn("remaining installations", sentence)
         self.assertTrue(spike_report.spike_paragraph(
@@ -369,7 +381,7 @@ class TestTheText(unittest.TestCase):
         self.assertNotIn("reached both majors", text)
 
     def test_the_prompt_shows_where_the_step_began(self):
-        spike = versionstep.spike_facts(_result(), _result()["fires"][0], CFG)
+        spike = _step_facts()
         series = {"nightly": {"156": {"installs": 3, "all_installs": 900, "per_10k": 33.3},
                               "157": {"installs": 9, "all_installs": 950, "per_10k": 94.7}},
                   "beta": {"156": {"installs": 20, "all_installs": 5000, "per_10k": 40.0},
@@ -494,7 +506,7 @@ class TestTheBrief(unittest.TestCase):
         from crashclouseau import sigfamily
         from crashclouseau.agent import orchestrator
 
-        spike = versionstep.spike_facts(_result(), _result()["fires"][0], CFG)
+        spike = _step_facts()
         esc = _FakeEscalation(id=9, signature=SIG, product="Firefox", channel="release",
                               build_day=date(2026, 9, 29), buildid="20260928155810",
                               uuid="u-1", kind="version_step",
@@ -663,7 +675,7 @@ class TestPingArm(unittest.TestCase):
         self.counts.return_value = (None, None)
         only = versionstep.with_pings(self._scan(), CFG)["fires"][1]
         self.assertEqual((only["installs"], only["reports"]), (None, None))
-        text = spikes.describe(versionstep.spike_facts(_result(), only, CFG), "release")
+        text = spikes.describe(_step_facts(only), "release")
         self.assertIn("this signature crashed an unknown number of the 50,000", text)
 
     def test_merging_again_reads_no_socorro(self):
@@ -726,14 +738,17 @@ class TestPeriodCounts(unittest.TestCase):
             self.assertIsNone(versionstep.period_installs(*args))
 
 
+def _ping_only_fire(installs=0):
+    return dict(signature=PING["signature"], installs=installs, reports=installs, from_installs=2,
+                from_reports=3, ratio=None, z=None, source="pings", pings=dict(PING, **PING_STEP))
+
+
 class TestPingText(unittest.TestCase):
     def test_a_ping_only_step_leads_with_the_pings(self):
-        fire = {"signature": "mtx_do_lock", "installs": 0, "reports": 0, "from_installs": 2,
-                "from_reports": 3, "ratio": None, "z": None, "source": "pings",
-                "pings": dict(PING, **PING_STEP)}
-        spike = versionstep.spike_facts(_result(), fire, CFG)
+        spike = _step_facts(_ping_only_fire())
         self.assertEqual(spike["source"], "pings")
-        self.assertEqual(spikes.describe(spike, "release"), (
+        sentence = spikes.describe(spike, "release")
+        self.assertEqual(sentence, (
             "Crash pings, which Firefox sends whether or not a crash report is submitted, show "
             "448.87 crash pings per million daily users on Firefox 157 (7 days from "
             "2026-09-29) against 2.33 on 156 (14 days from 2026-09-15): 192.28x (z = 44.09; "
@@ -745,28 +760,102 @@ class TestPingText(unittest.TestCase):
         from crashclouseau import html
         self.assertEqual(html._spike_numbers(spike),
                          "pings 448.87/M DAU on 157 vs 2.33 on 156 · 192.28x · z 44.09")
-        text = spike_agent._user_prompt({"signature": "mtx_do_lock", "channel": "release",
-                                         "spike": spike,
-                                         "spike_sentence": spikes.describe(spike, "release")})
+        text = spike_agent._user_prompt({"signature": PING["signature"], "channel": "release",
+                                         "spike": spike, "spike_sentence": sentence})
         self.assertIn("Crash pings, not crash reports, cleared the bars here (2.0x and z=5.0",
                       text)
 
+    def test_the_bug_distinguishes_scan_counts_from_the_later_population(self):
+        columns = [{"reports": 3, "installs": 2, "busiest": 2},
+                   {"reports": 1, "installs": 1, "busiest": 1}]
+        brief = {"spike": _step_facts(_ping_only_fire()),
+                 "population_table": {"columns": columns, "signatures": 2}}
+        text = spike_report.spike_paragraph(brief)
+        summary, separator, notes = text.partition("\n\n<details>\n")
+        self.assertTrue(separator)
+        lead, table = summary.split("\n\n", 1)
+        self.assertIn("The rise was found in crash pings", lead)
+        self.assertEqual(table.splitlines(), [
+            "| | Firefox 156 | Firefox 157 | Change |",
+            "|:---|:---:|:---:|:---:|",
+            "| Crash pings per million daily users | 2.33 | 448.87 | **192.28x (z = 44.09)** |",
+            "| Installations with this crash, of all with a crash report | 2 of 165,000 | "
+            "0 of 50,000 |  |",
+            "| Crash reports | 3 | 0 |  |",
+            "| *When this was posted, including alternate signature spellings* |  |  |  |",
+            "| Reports | 3 | 1 |  |",
+            "| Distinct install times | 2 | 1 |  |",
+            "| Reports from the busiest install time | 2 (67%) | 1 (100%) |  |",
+        ])
+        self.assertTrue(notes.startswith("<summary>How these were measured</summary>\n\n- "))
+        self.assertTrue(notes.endswith("\n\n</details>"))
+        self.assertIn("Firefox 156 over 14 days from 2026-09-15, Firefox 157 over 7 "
+                      "days from 2026-09-29; sampled from 2,004 clients.", notes)
+        self.assertIn("Firefox 157 in its first 7 days on release (2026-09-29 to 2026-10-05); "
+                      "Firefox 156 from its release on 2026-09-15 to 157's.", notes)
+        self.assertIn("Onset: the daily counts do not show whether the rise began with the release.",
+                      notes)
+        body = spike_report.build_spike_comment(brief, None, grounded=False)
+        self.assertIn(text, body)
+        self.assertNotIn("Crash-stats counts for this signature", body)
+
+    def test_the_population_divider_accepts_tables_without_signature_metadata(self):
+        brief = {"spike": _step_facts(), "population_table": {"columns": [{}, {}]}}
+        self.assertIn("| *When this was posted* |", spike_report.spike_paragraph(brief))
+
     def test_a_report_step_appends_the_pings(self):
-        fire = dict(_result()["fires"][0], pings=dict(PING, signature=SIG, **PING_STEP))
-        sentence = spikes.describe(versionstep.spike_facts(_result(), fire, CFG), "release")
+        spike = _step_facts(pings=dict(PING, signature=SIG, **PING_STEP))
+        sentence = spikes.describe(spike, "release")
         self.assertIn("(binomial excess z = 6.1, bar 3.62). Crash pings, which Firefox sends",
                       sentence)
         self.assertTrue(sentence.endswith("sampled from 2,004 clients). The daily counts do "
                                           "not show whether the rise began with the release."))
+        table = spike_report.spike_paragraph({"spike": spike})
+        self.assertIn("| Crash reports | 522 | 812 |  |\n"
+                      "| Crash pings per million daily users | 2.33 | 448.87 | 192.28x (z = 44.09) |",
+                      table)
+
+
+class TestVersionStepAge(unittest.TestCase):
+    def setUp(self):
+        self.spike = _step_facts()
+
+    def _render(self, **history):
+        return spike_report.spike_paragraph(dict(history, spike=self.spike))
+
+    def test_the_all_time_build_takes_precedence(self):
+        text = self._render(first_seen_ever="20180731173940", first_seen_any="20260101000000")
+        self.assertIn("on any channel is 20180731173940, built 2018-07-31, "
+                      "8 years before Firefox 157 reached release.", text)
+
+    def test_the_windowed_build_across_channels_takes_precedence(self):
+        text = self._render(first_seen_any="20260101000000", first_seen_channel="20260601000000")
+        self.assertIn("on any channel in the last 364 days is 20260101000000, "
+                      "built 2026-01-01, 9 months before Firefox 157 reached release.", text)
+
+    def test_the_channel_fallback_names_its_scope(self):
+        text = self._render(first_seen_channel="20260601000000")
+        self.assertIn("on release in the last 364 days is 20260601000000,", text)
+
+    def test_a_build_with_unknown_scope_is_omitted(self):
+        self.assertNotIn("The oldest build", self._render(first_seen="20260601000000"))
+
+    def _assert_relative_age(self, build, when):
+        self.assertIn(f", {when} Firefox 157 reached release.", self._render(first_seen_ever=build))
+
+    def test_build_date_relative_to_release(self):
+        self._assert_relative_age("20260929000000", "the day")
+        self._assert_relative_age("20260928000000", "1 day before")
+        self._assert_relative_age("20260801000000", "59 days before")
+        self._assert_relative_age("20260730000000", "2 months before")
+        self._assert_relative_age("20261003000000", "4 days after")
 
 
 class TestPingSweep(unittest.TestCase):
     setUp = TestTheSweep.setUp
 
     def _ping_result(self, installs):
-        return dict(_result(), fires=[dict(
-            signature="mtx_do_lock", installs=installs, reports=installs, from_installs=2,
-            from_reports=3, ratio=None, z=None, source="pings", pings=dict(PING, **PING_STEP))])
+        return dict(_result(), fires=[_ping_only_fire(installs)])
 
     def _sweep(self, installs):
         versionstep.scan.return_value = self._ping_result(installs)
