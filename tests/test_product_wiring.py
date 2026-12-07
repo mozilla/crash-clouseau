@@ -2440,7 +2440,7 @@ class TestBugPreview(unittest.TestCase):
         self.assertIsNone(
             report_bug.build_bug_preview(ui, self._stack3(), {"candidate": {"bug": 1}}))
 
-    def test_build_bug_preview_passes_the_recorded_file_components(self):
+    def test_build_bug_preview_passes_the_recorded_component_hints(self):
         ui = {"uuid": "u-1", "signature": "Foo::bar", "channel": "nightly",
               "buildid": "20260727081724", "product": "Fenix"}
         fc = {"stack": ["Core", "Disability Access APIs"]}
@@ -2450,7 +2450,7 @@ class TestBugPreview(unittest.TestCase):
         dossier = {"candidate": {"node": "n", "bug": 1},
                    "corroborations": {"file_components": fc, "history_components": history,
                                       "significant_frame": frame},
-                   "verdict": {}}
+                   "verdict": {"product": "Firefox for Android", "component": "Media"}}
         with mock.patch.object(report_bug, "resolve_product_component",
                                return_value=("Core", "Disability Access APIs")) as resolve, \
                 mock.patch.object(report_bug, "fetch_crash_reason", return_value={}), \
@@ -2460,7 +2460,8 @@ class TestBugPreview(unittest.TestCase):
             report_bug.build_bug_preview(ui, self._stack3(), dossier)
         resolve.assert_called_once_with(dossier["candidate"], "nightly", "Fenix",
                                         file_components=fc, history_components=history,
-                                        significant_frame=frame)
+                                        significant_frame=frame,
+                                        analysis=("Firefox for Android", "Media"))
 
     def test_build_bug_preview_shape(self):
         ui = {"uuid": "u-1", "signature": "Foo::bar", "channel": "nightly",

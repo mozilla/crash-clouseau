@@ -192,6 +192,11 @@ the failing check (the brief's "Builds with this check" line, a `MOZ_DIAGNOSTIC_
 what those builds do there. Code goes in a fenced block with its language tag (```cpp, ```js,
 ```rust, ```html).
 
+In a reported verdict, also name `product` and `component`: an existing Bugzilla pair, spelled
+exactly as Bugzilla spells it, read off a bug about this defect or inferred from the feature the
+crashing code serves (pick from the brief's BUGZILLA COMPONENTS list when there is one);
+`component_reason` says which. Leave both empty when you cannot tell.
+
 Shape:
 
 ```json
@@ -202,7 +207,7 @@ Shape:
   "hunks": [{"node": "<hg node>", "filename": "...", "header": "@@ ... @@", "lines": [], "citations": [{"kind": "diff_line", "node": "<hg node>", "filename": "...", "line": 42, "side": "added", "content": "..."}]}],
   "data_flow": {"summary": "...", "object_name": "...", "operation": "free", "citations": [{"kind": "searchfox", "permalink": "https://searchfox.org/...", "symbol_id": "js::Namespace::method", "repo": "mozilla-central"}]},
   "skeptic": [{"claim_ref": "edge0|mechanism|hunk0|...", "node": "", "status": "pass|fail|unverifiable", "note": "...", "citations": [ ... ]}],
-  "verdict": {"decision": "strong-evidence|lead|actionable|abstain", "confidence": "low|medium|probable|high", "title": "<= 100 chars: what fails and where, as a bug summary (a shutdown hang: '<work> blocks <pool> shutdown inside <call>')", "mechanism": {"statement": "...", "citations": [ ... ]}, "consistency": {"statement": "...", "citations": [ ... ]}, "fixes": ["..."], "confirm": "...", "without_check": "...", "state_origin": "reachable|unreachable_suspect|unreachable_unknown", "needinfo_draft": "soft text for a human to confirm/send (strong-evidence or lead)", "abstain_reason": "required iff decision=abstain", "abstain_kind": "iff decision=abstain: third_party|not_symbolicated|resource_exhaustion|hardware|pre_existing|no_candidate_explains_it|noise|other"}
+  "verdict": {"decision": "strong-evidence|lead|actionable|abstain", "confidence": "low|medium|probable|high", "title": "<= 100 chars: what fails and where, as a bug summary (a shutdown hang: '<work> blocks <pool> shutdown inside <call>')", "mechanism": {"statement": "...", "citations": [ ... ]}, "consistency": {"statement": "...", "citations": [ ... ]}, "fixes": ["..."], "confirm": "...", "without_check": "...", "product": "<Bugzilla product>", "component": "<Bugzilla component>", "component_reason": "<one line: where the pair came from>", "state_origin": "reachable|unreachable_suspect|unreachable_unknown", "needinfo_draft": "soft text for a human to confirm/send (strong-evidence or lead)", "abstain_reason": "required iff decision=abstain", "abstain_kind": "iff decision=abstain: third_party|not_symbolicated|resource_exhaustion|hardware|pre_existing|no_candidate_explains_it|noise|other"}
 }
 ```
 

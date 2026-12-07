@@ -70,6 +70,7 @@ import re
 from collections import Counter
 from datetime import date, datetime, timedelta, timezone
 from functools import cache
+from itertools import islice
 from types import SimpleNamespace
 
 from crashclouseau import (
@@ -92,8 +93,10 @@ _RAW_HEAD, _RAW_TAIL = 2000, 8000
 _HEX = frozenset("0123456789abcdef")
 _MIN_NODE = 7
 
-# Cache known component sets, including empty sets for closed products.
-_COMPONENTS_CACHE: dict = {}
+# Case-folded product name -> (Bugzilla name, active component descriptions).
+_PRODUCT_COMPONENTS: dict[str, tuple[str, dict[str, str]]] = {}
+# Products with more active components are not listed in a brief.
+_MAX_COMPONENT_CHOICES = 80
 # Overrides for the default Core :: General fallback.
 _FALLBACK_COMPONENT = {"Fenix": ("Firefox for Android", "General")}
 # Strip Searchfox/hg URL prefixes; extract paths without revision or line suffixes.
@@ -647,6 +650,13 @@ def file_raptor_lake_bug(esc, brief, findings=None):
             result["analysis_withheld"] = True
     bz_product, component, how = resolve_component(None, signature, product, stack,
                                                    raw_crash=raw)
+    if findings is not None and component == "General":
+        # The screened analysis may only replace General.
+        bz_product, component = report_bug.refine_general(
+            (bz_product, component), product,
+            analysis=(findings.product, findings.component), components=_components_of)
+        if component != "General":
+            how = "investigator"
     preview = spike_report.build_spike_preview(
         brief, findings, product=bz_product, component=component, details=details, stack=stack,
         grounded=findings is not None)
@@ -1504,6 +1514,7 @@ def build_spike_brief(esc, light=False):
     brief["stacks"] = _stacks(uuid, siblings, esc, seed)
     brief["daily"] = _daily_by_channel(esc.product, siblings)
     brief["coloaded"] = _coloaded(esc, siblings, seed)
+    brief["component_choices"] = component_choices(seed)
     return brief
 
 
@@ -1779,44 +1790,112 @@ def _pushdate(node, channel):
 # Filing
 # --------------------------------------------------------------------------- #
 def _components_of(product, timeout=30):
-    """Return active component names, an empty set for closed products, or None if unknown.
+    """Return active component names, an empty collection for closed products, or None."""
+    details = _product_details(product, timeout)
+    return details[1].keys() if details is not None else None
 
-    Treat Graveyard products as closed for filing, regardless of Bugzilla's active flag.
-    """
+
+def _product_details(product, timeout=30):
+    """Read and cache a product's canonical name and active component descriptions."""
     if not product:
         return None
     key = product.casefold()
     if key.endswith("graveyard"):
-        return set()
-    names = _COMPONENTS_CACHE.get(key)
-    if names is not None:
-        return names
+        return product, {}
+    if key in _PRODUCT_COMPONENTS:
+        return _PRODUCT_COMPONENTS[key]
 
     try:
         base = re.sub(r"/bug/?$", "", bugzilla_apply._bz_rest())
         r = net.get("{}/product".format(base),
                     params={"names": product,
-                            "include_fields": "name,is_active,components.name,components.is_active"},
+                            "include_fields": "name,is_active,components.name,"
+                                              "components.is_active,components.description"},
                     timeout=timeout)
         r.raise_for_status()
         for entry in r.json().get("products") or ():
             if (entry.get("name") or "").casefold() != key:
                 continue
             components = entry.get("components") if entry.get("is_active", True) else None
-            names = {c["name"] for c in components or () if c.get("name") and c.get("is_active", True)}
-            _COMPONENTS_CACHE[key] = names
-            return names
+            descriptions = {c["name"]: " ".join((c.get("description") or "").split())
+                            for c in components or () if c.get("name") and c.get("is_active", True)}
+            details = entry["name"], descriptions
+            _PRODUCT_COMPONENTS[key] = details
+            return details
     except Exception:  # noqa: BLE001
         logger.warning("spike: could not read the components of %r", product, exc_info=True)
     return None
 
 
-def _component_from_signature_bugs(signature, crash_product):
+def _product_name(product):
+    details = _PRODUCT_COMPONENTS.get(product.casefold())
+    return details[0] if details is not None else product
+
+
+def _eligible_product(product, foreign):
+    product = (product or "").strip()
+    key = product.casefold()
+    if not key or any(key == name.casefold() for name in foreign):
+        return None
+    return _product_name(product)
+
+
+def named_component(product, component, foreign=(), components_of=None):
+    """Return a confirmed active Bugzilla pair, matching names case-insensitively."""
+    product = _eligible_product(product, foreign)
+    component = (component or "").strip()
+    if not (product and component):
+        return None
+    components = (components_of or _components_of)(product)
+    if components is not None:
+        if component in components:
+            return _product_name(product), component
+        key = component.casefold()
+        for name in components:
+            if name.casefold() == key:
+                return _product_name(product), name
+        logger.info("component: %s :: %s is not an active Bugzilla component", product, component)
+    return None
+
+
+def component_choices(seed):
+    """Return ``{"product", "components": [[name, description]]}`` for a General stack.
+
+    Use the JVM significant frame, else the stack's moz.build pair. Return ``None``
+    unless that pair is General in a product with a readable, short component list.
+    """
+    seed = seed or {}
+    try:
+        significant, ranked = bugcomponents.jvm_significant(seed)
+        pair = (significant or {}).get("component")
+        if not pair:
+            frames = ranked or [f.get("filename") for f in seed.get("frames") or ()
+                                if isinstance(f, dict)]
+            pair = bugcomponents.file_components([], frames, ranked=bool(ranked)).get("stack")
+    except Exception:  # noqa: BLE001
+        logger.warning("component: could not map the stack for %s", seed.get("uuid"),
+                       exc_info=True)
+        return None
+    if not pair or pair[1] != "General":
+        return None
+    details = _product_details(pair[0])
+    if details is None:
+        return None
+    product, descriptions = details
+    if not 0 < len(descriptions) <= _MAX_COMPONENT_CHOICES:
+        return None
+    return {"product": product,
+            "components": [[name, descriptions[name]]
+                           for name in sorted(descriptions, key=str.casefold)]}
+
+
+def _component_from_signature_bugs(signature, crash_product, components_of=None):
     """Choose a signature's most common filing pair, preferring open bugs.
 
     Exclude foreign products and known inactive pairs; return (None, None) if none remain.
     """
     foreign = config.get_other_app_products(crash_product)
+    components_of = components_of or cache(_components_of)
     try:
         params = {
             "include_fields": "id,product,component,status,resolution,cf_crash_signature",
@@ -1834,7 +1913,7 @@ def _component_from_signature_bugs(signature, crash_product):
             return False
         if not (b.get("product") and b.get("component")) or b.get("product") in foreign:
             return False
-        components = _components_of(b["product"])
+        components = components_of(b["product"])
         return components is None or b["component"] in components
 
     rows = [b for b in bugs if usable(b)]
@@ -1856,20 +1935,18 @@ def _cited_paths(findings):
     return paths
 
 
-def _code_components(paths, foreign, rules, limit=None):
+def _code_components(paths, foreign, rules, components_of, limit):
     """Map paths outside tests and STACK_SKIP; limit resolved pairs before filtering.
     Exclude foreign products and check Bugzilla's active list when available."""
-    pcs = [tuple(pc) for pc in (
-        bugcomponents.component_for(p, rules) for p in paths
-        if p and not p.startswith(bugcomponents.STACK_SKIP) and not bugcomponents.is_test(p))
-        if pc][:limit]
+    mapped = (bugcomponents.component_for(path, rules) for path in paths
+              if path and not path.startswith(bugcomponents.STACK_SKIP) and not bugcomponents.is_test(path))
     out = []
-    for pc in pcs:
-        if pc[0] in foreign:
+    for product, component in islice(filter(None, mapped), limit):
+        if product in foreign:
             continue
-        components = _components_of(pc[0])
-        if components is None or pc[1] in components:
-            out.append(pc)
+        components = components_of(product)
+        if components is None or component in components:
+            out.append((product, component))
     return out
 
 
@@ -1896,68 +1973,74 @@ def resolve_component(findings, signature, crash_product, stack=None, raw_crash=
         # Cache empty maps too: _load does not cache failed fetches.
         return bugcomponents._load()
 
-    product, component, how = _resolve_component(findings, signature, crash_product, frames,
-                                                 load_rules, ranked=bool(ranked))
-    pc = (significant or {}).get("component") or ()
-    if component == "General" and len(pc) == 2 and pc[0] == product and pc[1] != "General":
-        components = _components_of(product)
-        if components is None or pc[1] in components:
-            return product, pc[1], "moz.build of {}".format(significant["function"])
-    if component == "General" and frames and load_rules():
+    components_of = cache(_components_of)
+    candidates = _component_candidates(findings, signature, crash_product, frames, load_rules,
+                                       bool(ranked), components_of)
+    fallback = None
+    for candidate in candidates:
+        if candidate[1] != "General":
+            return candidate
+        if fallback is None:
+            fallback = candidate
+
+    product, component, how = fallback
+    # The spike keeps its product: only a frame of the same product refines General.
+    frame = (significant or {}).get("component")
+    if frame and frame[0] == product and frame[1] != "General":
+        names = components_of(product)
+        if names is None or frame[1] in names:
+            return product, frame[1], "moz.build of {}".format(significant["function"])
+    if frames and load_rules():
         refined = bugcomponents.history_component(
-            product, frames, report_bug._bugs_product_component, _components_of,
+            product, frames, report_bug._bugs_product_component, components_of,
             rules=load_rules())
         if refined:
             return product, refined, "the file history of the stack"
     return product, component, how
 
 
-def _resolve_component(findings, signature, crash_product, frames, load_rules, ranked=False):
-    """Return ``(product, component, how)`` for a new bug.
+def _component_candidates(findings, signature, crash_product, frames, load_rules, ranked,
+                          components_of):
+    """Yield ``(product, component, how)`` candidates lazily, best first.
 
-    Prefer the investigator's pair, then signature bugs. Next try cited files and stack
-    frames within the investigator's product, then its General component. Otherwise try
-    cited files, stack frames, then the crash-product default. ``ranked`` frames (most
-    significant first) give their first pair instead of the most common one.
+    The investigator's pair once Bugzilla confirms it, then signature bugs. Next cited
+    files and stack frames within the investigator's product, then its General component,
+    which ends the list. Otherwise cited files, stack frames, then the crash-product
+    default. ``ranked`` frames (most significant first) give their first pair instead of
+    the most common one.
     """
     foreign = config.get_other_app_products(crash_product)
-    if findings is not None and findings.product and findings.component:
-        if findings.product in foreign:
-            logger.info("spike: the investigator's %s is another application's product",
-                        findings.product)
-        else:
-            components = _components_of(findings.product)
-            if components is None:
-                return findings.product, findings.component, "investigator (unverified: BMO unreachable)"
-            if findings.component in components:
-                return findings.product, findings.component, "investigator"
-            lowered = {c.lower(): c for c in components}
-            if findings.component.lower() in lowered:
-                return findings.product, lowered[findings.component.lower()], "investigator"
-            logger.info("spike: %s :: %s is not a Bugzilla component", findings.product,
-                        findings.component)
-    product, component = _component_from_signature_bugs(signature, crash_product)
+    pick = (named_component(findings.product, findings.component, foreign, components_of)
+            if findings is not None else None)
+    if pick:
+        yield pick[0], pick[1], "investigator"
+    product, component = _component_from_signature_bugs(signature, crash_product, components_of)
     if product and component:
-        return product, component, "the signature's existing bugs"
-    named = findings.product if findings is not None and findings.product not in foreign else None
+        yield product, component, "the signature's existing bugs"
+    named = _eligible_product(findings.product, foreign) if findings is not None else None
     cited = _cited_paths(findings)
     rules = load_rules() if cited or frames else {}
-    code = ((_code_components(cited, foreign, rules), "moz.build of the cited files",
-             False),
-            (_code_components(frames, foreign, rules, bugcomponents.STACK_WINDOW),
-             "moz.build of the stack", ranked)) if rules else ()
-    for pcs, how, prefer_first in code:
-        pc = _pick_component([pc for pc in pcs if pc[0] == named], prefer_first)
-        if pc:
-            return pc[0], pc[1], how
-    if named and "General" in (_components_of(named) or ()):
-        return named, "General", "the investigator's product"
+    code = []
+    if rules:
+        for paths, how, limit, prefer_first in (
+                (cited, "moz.build of the cited files", None, False),
+                (frames, "moz.build of the stack", bugcomponents.STACK_WINDOW, ranked)):
+            pcs = _code_components(paths, foreign, rules, components_of, limit)
+            eligible = [pc for pc in pcs if pc[0] == named] if named else pcs
+            pc = _pick_component(eligible, prefer_first)
+            if pc:
+                yield pc[0], pc[1], how
+            if named:
+                code.append((pcs, how, prefer_first))
+    if named and "General" in (components_of(named) or ()):
+        yield named, "General", "the investigator's product"
+        return
     for pcs, how, prefer_first in code:
         pc = _pick_component(pcs, prefer_first)
         if pc:
-            return pc[0], pc[1], how
+            yield pc[0], pc[1], how
     product, component = _FALLBACK_COMPONENT.get(crash_product, ("Core", "General"))
-    return product, component, "fallback"
+    yield product, component, "fallback"
 
 
 def _pick_venue(existing, build_day):

@@ -2263,6 +2263,11 @@ def _product_components(product):
     return spike_escalation._components_of(product, timeout=net.SERVICE_TIMEOUT)
 
 
+def _accepts_component(pair, components, *, allow_unknown=True):
+    names = components(pair[0])
+    return allow_unknown if names is None else pair[1] in names
+
+
 def _code_component(file_components, foreign, accepts):
     """Prefer overlap, then matching stack and changeset components.
 
@@ -2277,28 +2282,38 @@ def _code_component(file_components, foreign, accepts):
 
 
 def resolve_product_component(candidate, channel, product=None, file_components=None,
-                              history_components=None, significant_frame=None):
-    """Resolve a filing pair and refine General when possible.
-
-    Try the JVM frame and file history in the selected product, then in other products,
-    then moz.build estimates. Switching products requires a confirmed active component.
-    """
+                              history_components=None, significant_frame=None, analysis=None):
+    """Resolve a filing pair and refine General when possible (``refine_general``)."""
     # Cache unknown results too; retry them on the next resolution.
     components = functools.cache(_product_components)
 
-    def accepts(pc, *, allow_unknown=True):
-        names = components(pc[0])
-        return allow_unknown if names is None else pc[1] in names
-
+    accepts = functools.partial(_accepts_component, components=components)
     pc = _resolve_product_component(candidate, channel, product, file_components, accepts)
-    if pc[1] != "General":
+    return refine_general(pc, product, file_components, history_components, significant_frame,
+                          analysis, components=components)
+
+
+def refine_general(pc, product=None, file_components=None, history_components=None,
+                   significant_frame=None, analysis=None, components=None):
+    """Replace a General filing pair with the first usable specific hint.
+
+    Try the JVM frame and file history in the filing product, then in other products,
+    then moz.build estimates, then the analysis's ``(product, component)`` once Bugzilla
+    confirms it. Switching products requires a confirmed active component. ``product`` is
+    the Socorro application.
+    """
+    if not pc or pc[1] != "General":
         return pc
+
+    components = components or functools.cache(_product_components)
+
     filing_product = pc[0]
     frame = (significant_frame or {}).get("component") or ()
     frame = frame if len(frame) == 2 else ()
     history = history_components or {}
     files = file_components or {}
     code = [pair for key in ("overlap", "stack", "changeset") if (pair := files.get(key))]
+    foreign = config.get_other_app_products(product)
 
     hints = [((filing_product, history.get(filing_product)), "the file history")]
     if frame:
@@ -2311,15 +2326,24 @@ def resolve_product_component(candidate, channel, product=None, file_components=
                  for name in products if name != filing_product and name in history)
     hints.extend((pair, "the moz.build components") for pair in code)
 
-    foreign = config.get_other_app_products(product)
     for pair, source in hints:
         hint_product, component = pair
         if not component or component == "General" or hint_product in foreign:
             continue
-        if accepts(pair, allow_unknown=hint_product == filing_product):
-            logger.info("bug preview: filing in %s :: %s, from %s", hint_product, component, source)
-            return hint_product, component
-    return pc
+        if _accepts_component(pair, components, allow_unknown=hint_product == filing_product):
+            break
+    else:
+        if not analysis:
+            return pc
+        from crashclouseau.agent import spike_escalation
+
+        pair = spike_escalation.named_component(*analysis, foreign=foreign, components_of=components)
+        if not pair or pair[1] == "General":
+            return pc
+        source = "the analysis"
+
+    logger.info("bug preview: filing in %s :: %s, from %s", pair[0], pair[1], source)
+    return tuple(pair)
 
 
 def _resolve_product_component(candidate, channel, product, file_components, accepts):
@@ -3349,12 +3373,13 @@ def build_bug_preview(uuid_info, stack, dossier, related_bugs=None, other_app_bu
     channel = uuid_info.get("channel")
     uuid = uuid_info.get("uuid", "")
     author_unaskable = False
+    verdict = dossier.get("verdict") or {}
+    component_hints = {key: corro.get(key) for key in (
+        "file_components", "history_components", "significant_frame")}
+    component_hints["analysis"] = (verdict.get("product"), verdict.get("component"))
     if has_candidate:
         product, component = resolve_product_component(
-            candidate, channel, uuid_info.get("product"),
-            file_components=corro.get("file_components"),
-            history_components=corro.get("history_components"),
-            significant_frame=corro.get("significant_frame"))
+            candidate, channel, uuid_info.get("product"), **component_hints)
         person = _needinfo_person(candidate, channel, include_unaskable=True)
         author_unaskable = bool(person.get("unaskable"))
         if author_unaskable:
@@ -3363,11 +3388,15 @@ def build_bug_preview(uuid_info, stack, dossier, related_bugs=None, other_app_bu
         # Use the fixed bug's component if it still accepts filings, and ask its assignee.
         product = incomplete_fix.get("product") or uuid_info.get("product") or "Core"
         component = incomplete_fix.get("component") or "General"
-        names = _product_components(product)
+        components = functools.cache(_product_components)
+        names = components(product)
         if names is not None and component not in names:
             logger.info("bug preview: fixed bug lives in %s :: %s, which no longer accepts bugs",
                         product, component)
             product = component = None
+        else:
+            product, component = refine_general((product, component), uuid_info.get("product"),
+                                                components=components, **component_hints)
         person = _person_for_account(incomplete_fix.get("assigned_to"))
     # Version lives on the build row, not on the page's uuid_info; best-effort, and the
     # stats sentence simply omits it when unavailable.

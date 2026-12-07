@@ -653,6 +653,10 @@ class Verdict(BaseModel):
     # leaves it empty the filer derives one (``report_bug.bucket_title``). Normalised, never
     # validated -- a field the model may omit must not be able to destroy a verdict.
     title: str = ""
+    # The Bugzilla pair the analysis names; the filer uses it only to replace General.
+    product: str = ""
+    component: str = ""
+    component_reason: str = ""
     # Optional sections for the filed bug.
     fixes: list[str] = Field(default_factory=list)
     confirm: str = ""
@@ -663,6 +667,11 @@ class Verdict(BaseModel):
     def _one_line_title(cls, v):
         text = " ".join(str(v or "").split())
         return text[:200]
+
+    @field_validator("product", "component", "component_reason", mode="before")
+    @classmethod
+    def _one_line_component(cls, v):
+        return " ".join(str(v or "").split())[:300]
 
     @field_validator("state_origin", mode="before")
     @classmethod
@@ -736,7 +745,9 @@ def kept_analysis(verdict):
         return {}
     return {"mechanism": verdict.mechanism, "consistency": verdict.consistency,
             "fixes": list(verdict.fixes), "confirm": verdict.confirm,
-            "without_check": verdict.without_check, "state_origin": verdict.state_origin}
+            "without_check": verdict.without_check, "state_origin": verdict.state_origin,
+            "product": verdict.product, "component": verdict.component,
+            "component_reason": verdict.component_reason}
 
 
 class Dossier(BaseModel):

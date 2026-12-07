@@ -2390,9 +2390,21 @@ def _user_prompt(crash: dict) -> str:
     # After the candidate list, because it is about what to do when that list does not
     # answer the question the rate above just raised.
     lines += _unexplained_rise_lines(crash)
+    lines += component_choice_lines(crash.get("component_choices"))
     if extra:
         lines += ["", str(extra)]
     return "\n".join(lines)
+
+
+def component_choice_lines(choices: dict | None) -> list[str]:
+    """List a General stack's active components for the product/component pick."""
+    if not choices:
+        return []
+    product = choices["product"]
+    return ["", f"BUGZILLA COMPONENTS: the crashing code maps to {product} :: General. "
+            "Name the component that owns the affected feature. Keep General if none fits.",
+            *(f"- {name}: {description}" if description else f"- {name}"
+              for name, description in choices["components"])]
 
 
 def _unexplained_rise_lines(crash: dict) -> list[str]:

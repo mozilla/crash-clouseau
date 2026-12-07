@@ -5863,8 +5863,11 @@ def run_evidence_agent(uuid, force=False):
         # is minutes long, and a live run that stops beating is exactly what would let the reaper
         # duplicate work in flight.
         with _heartbeat(uuid):
+            from crashclouseau.agent.spike_escalation import component_choices
+
             # Read comments only after this worker has claimed the run.
             seed["bug_comment_facts"] = _bug_comment_facts(seed)
+            seed["component_choices"] = component_choices(seed)
             llm_cfg = config.get_llm()
             tools_cfg = config.get_agent()
             principal = llm_cfg.get("principal", {})

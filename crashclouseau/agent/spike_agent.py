@@ -587,6 +587,7 @@ def _user_prompt(brief: dict) -> str:
         lines += ["", "No candidate changesets could be enumerated for this build (the pushlog "
                       "window was unavailable); use mcp__history__* and blame on the crashing "
                       "files to find what changed."]
+    lines += triage.component_choice_lines(brief.get("component_choices"))
     if brief.get("notes"):
         lines += ["", str(brief["notes"])]
     lines += [

@@ -433,6 +433,22 @@ class TestTheAnalysedFiling(_FilerBase):
                                  "raptor_lake_candidate_bugs": {}})
         self.brief["raw_crash"] = {"address": "0x0"}
 
+    def _assert_destination(self, stack_component, expected):
+        findings = _external()
+        with mock.patch.object(se, "resolve_component",
+                               return_value=("Core", stack_component, "moz.build of the stack")), \
+                mock.patch.object(se, "_components_of", return_value={findings.component}):
+            out = se._file_raptor_lake(self.esc, self.brief, findings, True)
+        self.assertTrue(out["filed"], out)
+        payload, = self.created
+        self.assertEqual((payload["product"], payload["component"]), ("Core", expected))
+
+    def test_the_analysis_replaces_a_general_destination(self):
+        self._assert_destination("General", "CSS Parsing and Computation")
+
+    def test_the_analysis_preserves_a_specific_destination(self):
+        self._assert_destination("Graphics", "Graphics")
+
     def test_it_is_filed_invalid_with_the_analysis_and_no_needinfo(self):
         findings = _external(culprit={"node": "2222222bbbbcccc", "bug": 22,
                                       "confidence": "medium", "why": "w"})

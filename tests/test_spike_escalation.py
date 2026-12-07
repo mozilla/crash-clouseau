@@ -358,7 +358,7 @@ class TestComponent(unittest.TestCase):
         product = {"name": "Example Product", "is_active": active, "components": [
             {"name": "A", "is_active": True}, {"name": "B", "is_active": False}]}
         response = mock.Mock(**{"json.return_value": {"products": [product]}})
-        with mock.patch.dict(se._COMPONENTS_CACHE, clear=True), \
+        with mock.patch.dict(se._PRODUCT_COMPONENTS, clear=True), \
                 mock.patch.object(se.net, "get", return_value=response) as get:
             self.assertEqual(se._components_of("example PRODUCT"), expected)
             self.assertEqual(se._components_of(product["name"]), expected)
@@ -393,10 +393,26 @@ class TestComponent(unittest.TestCase):
                     mock.patch.object(se, "_components_of", side_effect=open_components.get):
                 self.assertEqual(se._component_from_signature_bugs("sig", "Fenix"), want)
 
-    def test_bugzilla_unreachable_takes_the_investigators_word(self):
+    def test_bugzilla_unreachable_never_files_an_unchecked_name(self):
+        # Bugzilla would refuse a misspelled component on every create retry.
         f = SpikeFindings(summary="S", product="Core", component="Graphics")
-        with mock.patch.object(se, "_components_of", return_value=None):
-            self.assertEqual(se.resolve_component(f, "sig", "Firefox")[:2], ("Core", "Graphics"))
+        with mock.patch.object(se, "_components_of", return_value=None) as components, \
+                mock.patch.object(se, "_component_from_signature_bugs",
+                                  return_value=(None, None)):
+            self.assertEqual(se.resolve_component(f, "sig", "Firefox"),
+                             ("Core", "General", "fallback"))
+        components.assert_called_once_with("Core")
+
+    def test_an_investigator_general_lets_the_signatures_bugs_answer(self):
+        f = SpikeFindings(summary="S", product="Core", component="General")
+        with mock.patch.object(se, "_components_of", return_value={"General", "Graphics"}), \
+                mock.patch.object(se, "_component_from_signature_bugs") as signature:
+            signature.return_value = ("Core", "Graphics")
+            self.assertEqual(se.resolve_component(f, "sig", "Firefox"),
+                             ("Core", "Graphics", "the signature's existing bugs"))
+            signature.return_value = (None, None)
+            self.assertEqual(se.resolve_component(f, "sig", "Firefox"),
+                             ("Core", "General", "investigator"))
 
     _RULES = {
         "third_party/application-services/": ["Application Services", "General"],
@@ -459,10 +475,13 @@ class TestComponent(unittest.TestCase):
         lookup.assert_not_called()
 
     def test_the_stack_window_counts_resolvable_frames(self):
-        frames = ["image/Image.cpp"] + ["toolkit/components/uniffi-bindgen-gecko-js/viaduct.kt"] * 20
-        with mock.patch.object(se.bugcomponents, "STACK_WINDOW", 1):
+        frames = ["unmapped.cpp", "image/Image.cpp", "toolkit/components/uniffi-bindgen-gecko-js/V.kt"]
+        with mock.patch.object(se.bugcomponents, "STACK_WINDOW", 1), \
+                mock.patch.object(se.bugcomponents, "component_for",
+                                  wraps=se.bugcomponents.component_for) as lookup:
             self.assertEqual(self._resolve(None, "Firefox", frames),
                              ("Core", "Graphics: ImageLib", "moz.build of the stack"))
+        self.assertEqual([call.args[0] for call in lookup.call_args_list], frames[:2])
 
     def test_the_file_history_refines_a_general_answer(self):
         # An unknown investigator component falls back to General before history refinement.
@@ -487,7 +506,7 @@ class TestComponent(unittest.TestCase):
     _FENIX = "mobile/android/fenix/app/src/main/java/org/mozilla/fenix/"
     _GV = "mobile/android/geckoview/src/main/java/org/mozilla/geckoview/"
 
-    def _resolve_jvm(self, findings, raw_crash):
+    def _resolve_jvm(self, findings, raw_crash, signature_bugs=(None, None)):
         rules = dict(self._RULES, **{"mobile/": ["Firefox for Android", "General"],
                                      self._FENIX + "tabs/": ["Firefox for Android", "Tabs"],
                                      "mobile/android/geckoview/": ["GeckoView", "General"]})
@@ -500,7 +519,7 @@ class TestComponent(unittest.TestCase):
                  "org/mozilla/geckoview/GeckoResult.java": self._GV + "GeckoResult.java"}
         with mock.patch.object(se, "_components_of", side_effect=active.get), \
                 mock.patch.object(se, "_component_from_signature_bugs",
-                                  return_value=(None, None)), \
+                                  return_value=signature_bugs), \
                 mock.patch.object(se.bugcomponents, "_load", return_value=rules), \
                 mock.patch.object(se.bugcomponents, "history_component",
                                   return_value=None) as history, \
@@ -525,13 +544,17 @@ class TestComponent(unittest.TestCase):
     def test_the_significant_frame_refines_a_general_answer_of_its_product(self):
         general = SpikeFindings(summary="S", product="Firefox for Android", component="General")
         out, history = self._resolve_jvm(general, self._TABS_CAUSE)
-        self.assertEqual(out, ("Firefox for Android", "Tabs",
-                               "moz.build of org.mozilla.fenix.tabs.TabsKt.g"))
+        self.assertEqual(out, ("Firefox for Android", "Tabs", "moz.build of the stack"))
         history.assert_not_called()
         geckoview = SpikeFindings(summary="S", product="GeckoView", component="General")
         out, history = self._resolve_jvm(geckoview, self._TABS_CAUSE)
         self.assertEqual(out, ("GeckoView", "General", "investigator"))
         history.assert_called_once()
+
+    def test_a_general_signature_bug_does_not_hide_the_stacks_component(self):
+        general = SpikeFindings(summary="S", product="Firefox for Android", component="General")
+        out, _ = self._resolve_jvm(general, self._TABS_CAUSE, ("GeckoView", "General"))
+        self.assertEqual(out, ("Firefox for Android", "Tabs", "moz.build of the stack"))
 
     def test_the_fallback_follows_the_crash_product(self):
         self.assertEqual(self._resolve(None, "Fenix"), ("Firefox for Android", "General", "fallback"))
