@@ -3472,6 +3472,41 @@ class Dossier(db.Model):
         return (d.payload or {}).get("filed_bug") if d is not None else None
 
     @staticmethod
+    def _filings_on_bug(bug_id, signature, *fields):
+        fb = Dossier.payload["filed_bug"]
+        return (
+            db.session.query(UUID.uuid, *fields)
+            .select_from(Dossier)
+            .join(UUID, Dossier.uuidid == UUID.id)
+            .filter(fb["filed"].astext == "true",
+                    fb["bug"].astext == str(bug_id),
+                    fb["signature"].astext.in_(sorted(utils.lambda_siblings(signature))))
+            .order_by(Dossier.id)
+        )
+
+    @staticmethod
+    def filings_on_bug_for_build(bug_id, signature, buildid, channel, product):
+        """Published analyses for a signature and build, or None on lookup failure."""
+        fb = Dossier.payload["filed_bug"]
+        try:
+            rows = (Dossier._filings_on_bug(int(bug_id), signature, fb)
+                    .filter(fb["buildid"].astext == str(buildid)).all())
+        except Exception:
+            logger.error("Cannot read the dossier filings on bug %s", bug_id, exc_info=True)
+            db.session.rollback()
+            return None
+        out = []
+        for uuid, filed in rows:
+            filed = filed or {}
+            if filed.get("mode") == "same_defect" or filed.get("channel") != channel or (
+                    filed.get("product") or "Firefox") != product:
+                continue
+            cand = filed.get("candidate") or {}
+            out.append({"uuid": uuid, "at": str(filed.get("at") or "")[:10],
+                        "node": cand.get("node") or "", "bug": cand.get("bug")})
+        return out
+
+    @staticmethod
     def already_commented(bug_id, signature):
         """``{"uuid": ...}`` when we have ALREADY put an analysis of *signature* on *bug_id*,
         else ``None`` — the gate that stops one bug collecting the same wall of text twice.
@@ -3496,24 +3531,8 @@ class Dossier(db.Model):
         so a DB failure produces silence rather than a duplicate."""
         if not bug_id or not signature:
             return None
-        fb = Dossier.payload["filed_bug"]
         try:
-            row = (
-                db.session.query(UUID.uuid)
-                .select_from(Dossier)
-                .join(UUID, Dossier.uuidid == UUID.id)
-                .filter(
-                    # `filed` matters: a SKIPPED filing is recorded under the same key (see
-                    # `filed_bug_rows`), and a skip must not block the comment it declined
-                    # to make.
-                    fb["filed"].astext == "true",
-                    fb["bug"].astext == str(bug_id),
-                    # Either demangling of the lambda: one defect, one comment.
-                    fb["signature"].astext.in_(sorted(utils.lambda_siblings(signature))),
-                )
-                .order_by(Dossier.id)
-                .first()
-            )
+            row = Dossier._filings_on_bug(bug_id, signature).first()
         except Exception:                                  # pragma: no cover - defensive
             return {"skipped": "prior-comment lookup failed"}
         return {"uuid": row.uuid} if row else None

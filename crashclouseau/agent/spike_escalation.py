@@ -2510,7 +2510,7 @@ def file_spike_bug(esc, brief, findings, grounded=True):
         if check:
             result["same_defect_check"] = check
     if venue is not None:
-        repeat = _repeat_decline(venue, findings, grounded, esc.id, screened["culprit_bug"])
+        repeat = _repeat_decline(venue, findings, grounded, esc, screened["culprit_bug"])
         if repeat is not None:
             return dict(result, bug=venue["id"], venue_kind=venue_kind, **repeat)
         one_host = _one_host_external(esc, signature, findings, grounded)
@@ -2774,23 +2774,28 @@ def _names_a_regression(findings, grounded):
     return bool(culprit is not None and culprit.node and culprit.confidence != "low")
 
 
-def _repeat_decline(venue, findings, grounded, escalation_id, culprit_bug=None):
+def _repeat_decline(venue, findings, grounded, esc, culprit_bug=None):
     """Return skip/retry fields, or ``None`` to allow a comment.
 
-    Ignore signature-only filings. After volume-only filings, require analysis;
-    after analysis, require a new grounded culprit at medium confidence or higher.
-    Compare culprit nodes, bug IDs and the venue's ``regressed_by``. Retry unreadable
-    history; *culprit_bug* is the ID resolved by ``_screen``.
+    Count earlier spike analyses and crash analyses from the same build. After a volume-only
+    filing require analysis. After an analysis require a new grounded culprit.
     """
     bug_id = venue["id"]
-    prior = models.SpikeEscalation.filings_on_bug(bug_id, exclude_id=escalation_id)
-    if prior is None:
+    spikes = models.SpikeEscalation.filings_on_bug(bug_id, exclude_id=esc.id)
+    signature = (esc.signature or "").strip()
+    buildid = getattr(esc, "buildid", None)
+    analyses = []
+    if spikes is not None and signature and buildid:
+        analyses = models.Dossier.filings_on_bug_for_build(
+            bug_id, signature, buildid, esc.channel, esc.product)
+    if spikes is None or analyses is None:
         return {"retry": True, "skipped": "could not read our earlier filings on bug {}; not "
                                           "risking a repeated comment".format(bug_id)}
-    prior = [p for p in prior if p.get("mode") != "same_defect"]
-    if not prior:
+    spikes = [p for p in spikes if p.get("mode") != "same_defect"]
+    if not spikes and not analyses:
         return None
-    published = [_published(p) for p in prior]
+    published = [_published(p) for p in spikes]
+    published.extend((True, p["node"], p["bug"]) for p in analyses)
     analysed = any(analysis for analysis, _node, _bug in published)
     if not analysed:
         if spike_report.has_analysis(findings, grounded):
@@ -2803,12 +2808,18 @@ def _repeat_decline(venue, findings, grounded, escalation_id, culprit_bug=None):
         known = any(n.startswith(culprit.node) or culprit.node.startswith(n) for n in nodes)
         if not known and (bug is None or bug not in bugs):
             return None
-    last = prior[-1]
-    return {"earlier_filings": [p["id"] for p in prior],
-            "skipped": "bug {} already has {} spike filing(s) of ours, the latest on {} "
-                       "(escalation {}); this one adds no {}".format(
-                           bug_id, len(prior), last["at"] or "?", last["id"],
-                           "new culprit" if analysed else "analysis")}
+    adds = "new culprit" if analysed else "analysis"
+    out = {"earlier_filings": [p["id"] for p in spikes]}
+    if analyses:
+        last = analyses[-1]
+        out["earlier_analyses"] = [p["uuid"] for p in analyses]
+        return dict(out, skipped=(
+            "bug {} already has our analysis of crash {} from this build, on {}; this spike "
+            "adds no {}".format(bug_id, last["uuid"], last["at"] or "?", adds)))
+    last = spikes[-1]
+    return dict(out, skipped=(
+        "bug {} already has {} spike filing(s) of ours, the latest on {} (escalation {}); this "
+        "one adds no {}".format(bug_id, len(spikes), last["at"] or "?", last["id"], adds)))
 
 
 _NOT_OURS = ("external", "environment")

@@ -2747,6 +2747,15 @@ def _same_defect_clause(bug, check):
     return "bug {} is the same defect".format(bug)
 
 
+def _published_candidate(dossier, withheld=False, withdrawn=()):
+    """Snapshot the public candidate in the filing record so reruns cannot replace it."""
+    candidate = (dossier or {}).get("candidate") or {}
+    node, bug = candidate.get("node"), candidate.get("bug")
+    if withheld or not node or (bug and int(bug) in {int(b) for b in withdrawn or () if b}):
+        return {}
+    return {"candidate": {"node": node, "bug": bug}}
+
+
 def _add_to_same_defect_bug(bug, signature, check, mode, token, why=None):
     """Add the signature without a comment in comment mode; otherwise decline.
 
@@ -3134,7 +3143,8 @@ def _wake_stale_bug(uuid, uuid_info, stack, dossier, existing, cfg, token, famil
               "product": uuid_info.get("product"),
               "buildid": utils.get_buildid(uuid_info.get("buildid")),
               "at": datetime.now(timezone.utc).isoformat(), "wake_stale": wake,
-              "needinfo": email or None}
+              "needinfo": email or None,
+              **_published_candidate(dossier, withdrawn=screened["withdrawn"])}
     if email and not ask:
         result["needinfo_already_set"] = email
     if via_note:
@@ -4114,7 +4124,8 @@ def _autofile_bug(uuid, uuid_info, stack, dossier, verdict, confidence, floor_wa
     result = {"filed": False, "uuid": uuid, "signature": signature,
               "channel": channel, "product": product,
               "buildid": utils.get_buildid(uuid_info.get("buildid")),
-              "at": datetime.now(timezone.utc).isoformat()}
+              "at": datetime.now(timezone.utc).isoformat(),
+              **_published_candidate(dossier, withhold, withdrawn)}
     if same_defect_check:
         result["same_defect_check"] = same_defect_check
     if different:

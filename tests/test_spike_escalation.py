@@ -688,6 +688,7 @@ class _FilerBase(unittest.TestCase):
             mock.patch.object(models.SpikeEscalation, "filings_on", return_value=[]),
             # No prior filings unless overridden.
             mock.patch.object(models.SpikeEscalation, "filings_on_bug", return_value=[]),
+            mock.patch.object(models.Dossier, "filings_on_bug_for_build", return_value=[]),
             mock.patch.object(bugzilla_apply, "_fixed_bugs_about", return_value=[]),
             mock.patch.object(se, "_bug_state", return_value=None),
             # Anonymous BMO sees none of our prior bugs unless a test says so: an open bug of
@@ -1478,12 +1479,12 @@ class TestRepeatComments(_FilerBase):
     _OPEN = [{"id": 55, "creation_time": "2026-08-20T00:00:00Z", "product": "Core",
               "keywords": [], "regressed_by": []}]
 
-    def _file(self, findings, prior, grounded=True, open_bugs=None):
+    def _file(self, findings, prior, grounded=True, open_bugs=None, esc=None):
         with mock.patch.object(bugzilla_apply, "_open_bugs_for_signature",
                                return_value=open_bugs or self._OPEN), \
                 mock.patch.object(models.SpikeEscalation, "filings_on_bug",
                                   return_value=prior) as lookup:
-            res = se.file_spike_bug(_esc(), self.brief, findings, grounded=grounded)
+            res = se.file_spike_bug(esc or _esc(), self.brief, findings, grounded=grounded)
         return res, lookup
 
     @staticmethod
@@ -1549,6 +1550,44 @@ class TestRepeatComments(_FilerBase):
         res, _ = self._file(None, self._prior(analysis=False), grounded=False)
         self.assertFalse(res["filed"])
         self.assertTrue(res["skipped"].endswith("this one adds no analysis"))
+
+    def _file_after_analysis(self, findings, own):
+        with mock.patch.object(models.Dossier, "filings_on_bug_for_build",
+                               return_value=own) as lookup:
+            res, _ = self._file(findings, [])
+        return res, lookup
+
+    def _analysis(self, node=None, bug=None):
+        return {"uuid": "earlier-crash", "at": "2026-12-10",
+                "node": node or self.findings.culprit.node, "bug": bug}
+
+    def test_our_analysis_from_this_build_naming_the_culprit_writes_nothing(self):
+        own = [self._analysis()]
+        res, lookup = self._file_after_analysis(self.findings, own)
+        esc = _esc()
+        lookup.assert_called_once_with(55, esc.signature, esc.buildid, esc.channel, esc.product)
+        self.assertFalse(res["filed"])
+        self.assertEqual((res["earlier_filings"], res["earlier_analyses"]), ([], [own[0]["uuid"]]))
+        self.assertTrue(res["skipped"].endswith("this spike adds no new culprit"))
+        res, _ = self._file_after_analysis(self._no_culprit(), own)
+        self.assertFalse(res["filed"])
+        self.assertEqual(self.comments, [])
+
+    def test_a_culprit_our_analysis_did_not_name_is_posted(self):
+        own = [self._analysis(node="1111111aaaa", bug=11)]
+        res, _ = self._file_after_analysis(self.findings, own)
+        self.assertEqual((res["filed"], res["mode"]), (True, "spike_comment"))
+
+    def test_without_a_buildid_only_spike_filings_count(self):
+        with mock.patch.object(models.Dossier, "filings_on_bug_for_build") as lookup:
+            res, _ = self._file(self.findings, [], esc=_esc(buildid=None))
+        lookup.assert_not_called()
+        self.assertTrue(res["filed"])
+
+    def test_an_unreadable_analysis_history_retries(self):
+        res, _ = self._file_after_analysis(self.findings, None)
+        self.assertFalse(res["filed"])
+        self.assertTrue(res["retry"])
 
     def test_an_analysis_without_a_summary_is_still_an_analysis(self):
         unsummarised = self.findings.model_copy(update={"summary": ""})

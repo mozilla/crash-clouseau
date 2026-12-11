@@ -2303,11 +2303,13 @@ class TestSignatureMatching(_Base):
         self.assertEqual(self.created[0]["status"], "NEW")
 
     def test_the_outcome_is_recorded_for_audit_and_idempotence(self):
-        self._file()
+        candidate = {"node": "51d06fef08b9", "bug": 42}
+        self._file(dossier={"candidate": candidate})
         uuid, info = self.filed[0]
         self.assertEqual(uuid, "u-1")
         self.assertEqual((info["bug"], info["mode"], info["filed"]), (999, "new_bug", True))
         self.assertTrue(info["at"])
+        self.assertEqual(info["candidate"], candidate)
 
 
 class TestFailuresAreContained(_Base):
@@ -2759,6 +2761,7 @@ class TestTheSecurityVenue(_Base):
         res = self._file_unsafe()
         self.assertEqual(res["security_groups"], ["core-security"])
         self.assertTrue(res["memory_unsafe_signals"])
+        self.assertNotIn("candidate", self.filed[0][1])
 
     def test_the_needinfo_retry_does_not_strip_the_restriction(self):
         """`_create_bug_keeping_the_bug` retries by stripping `flags`. If a future "retry
@@ -2931,6 +2934,28 @@ class TestAlreadyCommentedRoundTrip(unittest.TestCase):
     @staticmethod
     def _info(bug, signature, filed=True, mode="comment_on_existing"):
         return {"filed": filed, "bug": bug, "signature": signature, "mode": mode}
+
+    def test_analysis_history_matches_the_build_and_preserves_the_published_candidate(self):
+        bug = 2062934
+        buildid = self.BUILDID.strftime("%Y%m%d%H%M%S")
+        filing = dict(self._info(bug, self.SIG), buildid=buildid, channel="nightly",
+                      product="Firefox", at="2026-08-19T10:00:00+00:00")
+        candidate = {"node": "51d06fef08b9", "bug": 42}
+        published = self._filed("afc-published", dict(filing, candidate=candidate))
+        legacy = self._filed("afc-legacy", filing)
+        for uuid, overrides in (
+                ("afc-signature", {"signature": self.OTHER}), ("afc-mode", {"mode": "same_defect"}),
+                ("afc-build", {"buildid": "20260818194200"}), ("afc-channel", {"channel": "beta"}),
+                ("afc-product", {"product": "Fenix"}), ("afc-skip", {"filed": False}),
+                ("afc-bug", {"bug": bug + 1})):
+            self._filed(uuid, dict(filing, **overrides))
+        models.Dossier.upsert(published, payload={"dossier": {"candidate": {"node": "rerun"}}},
+                              status="done")
+        self.assertEqual(models.Dossier.filings_on_bug_for_build(
+            bug, self.SIG, buildid, "nightly", "Firefox"), [
+            {"uuid": published, "at": "2026-08-19", **candidate},
+            {"uuid": legacy, "at": "2026-08-19", "node": "", "bug": None},
+        ])
 
     def test_a_comment_we_posted_is_found(self):
         self._filed("afc-0001-aaaa-bbbb-ccccddddeeee", self._info(2062934, self.SIG))
