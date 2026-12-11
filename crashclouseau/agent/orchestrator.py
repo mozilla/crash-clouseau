@@ -26,7 +26,9 @@ from datetime import datetime, timedelta, timezone
 
 from rq import Retry
 
-from crashclouseau import app, config, db, mailmap, models, sensitive, sigfamily, utils, worker
+from crashclouseau import (
+    app, config, corroborations, db, mailmap, models, sensitive, sigfamily, utils, worker,
+)
 from crashclouseau.agent.errors import MissingHandoffError
 from crashclouseau.agent.experts import area_experts
 from crashclouseau.agent.schema import (
@@ -2346,8 +2348,8 @@ def _frequency_regression_reasons(seed):
     return reasons
 
 
-def _actionable_origin_age_facts(seed, first_seen, pushdate):
-    """Return the unrounded build-relative age and optional signature-ordering facts."""
+def _actionable_origin_age_facts(seed, first_seen, pushdate, adds_check=False):
+    """Date the origin relative to the build and, when known, the signature."""
     from crashclouseau import sigage
 
     push_dt = sigage.to_datetime(pushdate)
@@ -2357,22 +2359,69 @@ def _actionable_origin_age_facts(seed, first_seen, pushdate):
         return {}
     days = (build_dt - push_dt).total_seconds() / 86400
     facts = {"origin_days_before_build": days}
-    if not first_seen:
+    if not first_seen and not adds_check:
         return facts
 
     clocks = [sigage.to_datetime(str(c)) for c in (
         first_seen, seed.get("signature_first_seen_ever"),
         seed.get("signature_first_seen_any")) if c]
     clocks = [c for c in clocks if c is not None]
-    if not clocks:
+    if not clocks and not adds_check:
         return facts
-    age = {"landed": push_dt.strftime("%Y-%m-%d"), "days_before_build": round(days, 1),
-           "predates_signature": all(push_dt <= c for c in clocks)}
-    older = _older_sibling(seed, push_dt)
-    if older:
-        age["older_sibling"] = older
+    age = {"landed": push_dt.strftime("%Y-%m-%d"), "days_before_build": round(days, 1)}
+    if adds_check:
+        # Reports from before the check landed cannot be crashes at this check.
+        age.update(predates_signature=True, adds_crash_reason=True,
+                   signature_older=any(c < push_dt for c in clocks))
+    else:
+        age["predates_signature"] = all(push_dt <= c for c in clocks)
+        older = _older_sibling(seed, push_dt)
+        if older:
+            age["older_sibling"] = older
     facts["actionable_origin_age"] = age
     return facts
+
+
+def _crash_frame_sites(raw, depth=5):
+    """Group source locations in the first few frames by path, in stack order."""
+    from crashclouseau import hang, inspector
+
+    threads = (raw.get("json_dump") or {}).get("threads") or []
+    idx = inspector.thread_for_analysis(raw)
+    sites = {}
+    if isinstance(idx, int) and 0 <= idx < len(threads):
+        for frame in (threads[idx].get("frames") or [])[:depth]:
+            frame = frame or {}
+            for entry in [*(frame.get("inlines") or ()), frame]:
+                entry = entry or {}
+                uri = str(entry.get("file") or "")
+                path = hang._frame_path(uri)
+                if path:
+                    sites.setdefault(path, []).append((entry.get("line"), uri))
+    return sites
+
+
+def _resolve_crash_check_origin(dossier, seed):
+    """Record the candidate's introduction of the failing check for the age gate."""
+    from crashclouseau.agent import patch_extract
+
+    verdict = getattr(dossier, "verdict", None)
+    candidate = getattr(dossier, "candidate", None)
+    if verdict is None or verdict.decision == Decision.abstain or not candidate or not candidate.node:
+        return
+    seed = seed if seed is not None else {}
+    raw = seed.get("raw_crash") or {}
+    reason = raw.get("moz_crash_reason") or (raw.get("json_dump") or {}).get("moz_crash_reason")
+    if not reason:
+        return
+    try:
+        found = patch_extract.crash_check_origin(
+            candidate.node, seed.get("channel") or "nightly", reason, _crash_frame_sites(raw))
+    except Exception:  # pragma: no cover - defensive; never break a verdict
+        logger.warning("agent: crash-check lookup failed for %s", seed.get("uuid"), exc_info=True)
+        return
+    if found:
+        seed["candidate_adds_crash_reason"] = {"node": candidate.node, **found}
 
 
 def _older_sibling(seed, landed):
@@ -2429,6 +2478,10 @@ def _apply_signature_age_gate(dossier, seed):
         return
     seed = seed or {}
     actionable = v.decision == Decision.actionable
+    added = corroborations.added_crash_check(seed, cand.node)
+    if added:
+        dossier.corroborations = {**(dossier.corroborations or {}),
+                                  "candidate_adds_crash_reason": dict(added)}
     cfg = config.get_agent_signature_age()
     first_seen = seed.get("signature_first_seen_buildid")
     # THE FAMILY'S CLOCK, when this name is a RENAME. A handoff predecessor (`sigfamily`: an
@@ -2467,9 +2520,10 @@ def _apply_signature_age_gate(dossier, seed):
         # A branch push can be later than the original landing.
         pushdate = sigage.pushdate_for_node(cand.node, channel) or pushdate
     if actionable:
-        dossier.corroborations = {**(dossier.corroborations or {}),
-                                  **_actionable_origin_age_facts(seed, first_seen, pushdate)}
-    if not first_seen or pushdate is None:
+        dossier.corroborations = {
+            **(dossier.corroborations or {}),
+            **_actionable_origin_age_facts(seed, first_seen, pushdate, adds_check=bool(added))}
+    if added or not first_seen or pushdate is None:
         return
     landed_after = sigage.days_landed_after_first_seen(first_seen, pushdate)
     if landed_after is None or landed_after <= cfg["min_age_days"]:
@@ -4368,7 +4422,6 @@ def _cooldown_decided_before_run(seed):
     do not count. A real spike on a newer build, a possible incomplete fix or a lookup
     failure allows triage.
     """
-    from crashclouseau import corroborations
     from crashclouseau.agent.result import CrashTriageResult
     from crashclouseau.agent.schema import Dossier
 
@@ -5344,6 +5397,8 @@ def _settle(result, seed):
     # that acts on the answer lives in the shared, offline-safe ladder. After the
     # backout resolve so a candidate we are about to suppress buys no lookups.
     _resolve_compiled_out(result.dossier, seed)
+    # Did the candidate add the failing check? Same cached raw-rev, read by the age gate.
+    _resolve_crash_check_origin(result.dossier, seed)
 
     # Does the cited struct layout actually say what the model said it says? One
     # `searchfox --field-layout` call, and only when a `struct_layout` citation

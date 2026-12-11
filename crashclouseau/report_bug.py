@@ -14,6 +14,7 @@ from libmozdata.hgmozilla import Mercurial
 from . import net
 from urllib.parse import parse_qs, quote, urlencode, urlparse
 from . import buginfo, compiled_out, config, crashpings, mailmap, models, r8, sensitive, utils
+from .corroborations import added_crash_check
 from .logger import logger
 
 # Start no earlier than this many days before the current UTC date.
@@ -1739,6 +1740,11 @@ def build_actionable_comment(uuid_info, stack, dossier, details=None, stats=None
                        else "The work the main thread waits for")
             facts.append("- {} -- {} -- was last changed by {}."
                          .format(subject, where, link))
+        elif age.get("adds_crash_reason") and age.get("landed"):
+            facts.append("- The check that fails was added in {}{}, which landed on {}{}."
+                         .format("this bug: " if own else "", link, age["landed"],
+                                 "; older reports under this signature are other crashes"
+                                 if age.get("signature_older") else ""))
         elif age.get("landed") and prior_reports:
             facts.append("- The failing code was last changed in {}{}, which landed on {}; "
                          "{} on builds made before that date."
@@ -2399,10 +2405,11 @@ def _resolve_product_component(candidate, channel, product, file_components, acc
     return None, None
 
 
-def is_suspected_regression(corroborations):
+def is_suspected_regression(corroborations, candidate=None):
     """May the filed bug call its candidate a REGRESSOR? Tri-state: ``True``/``False``/``None``.
 
-    True only when the candidate came from the crash build's own pushlog window
+    True when we verified that the candidate introduced the failing check, or when the
+    candidate came from the crash build's own pushlog window
     (``orchestrator._record_window_membership``), because that is the only recency evidence the
     pipeline ever has. ``None`` means nobody recorded it -- old dossiers, and offline runs -- and
     is treated as "no" by every caller: an unproven regression claim is the thing being fixed, so
@@ -2416,7 +2423,7 @@ def is_suspected_regression(corroborations):
 
     WHAT THE FLAG GATES, exactly, because the paragraph above is now one release out of date:
     this prose, the ``regression`` KEYWORD, and the ``regressed_by`` field
-    (``build_bug_preview``'s ``keywords`` and ``link_regressor``). It does NOT gate the needinfo
+    (``build_bug_preview``'s ``keywords`` and ``regressed_by``). It does NOT gate the needinfo
     or the ``blocked`` list — both are unconditional now, and the regressor's own bug was removed
     from ``blocked`` when ``regressed_by`` replaced it. And it deliberately does NOT gate the
     calibrated "N% worth investigating" number, which is a measured decision rather than an
@@ -2439,6 +2446,8 @@ def is_suspected_regression(corroborations):
     2062119 was filed for breaching. Returns ``False`` rather than ``None``: the run DID
     establish where the candidate came from, so this is a negative answer, not a silence."""
     corrob = corroborations or {}
+    if added_crash_check(corrob, (candidate or {}).get("node")):
+        return True
     if corrob.get("candidate_arrived_by_merge"):
         return False
     return corrob.get("candidate_in_pushlog_window")
@@ -2564,7 +2573,7 @@ def _explanation_comment(verdict, candidate, channel=None, corroborations=None,
         author = (author_display or "").strip() or _candidate_author(c)
         if author:
             link += " by {}".format(author)
-        if is_suspected_regression(corroborations):
+        if is_suspected_regression(corroborations, c):
             lines.append("Suspected regressor: {}.".format(link))
         elif (corroborations or {}).get("candidate_arrived_by_merge"):
             # Merge members are in the pushlog window but are not suspected regressors.
@@ -3374,9 +3383,12 @@ def build_bug_preview(uuid_info, stack, dossier, related_bugs=None, other_app_bu
     uuid = uuid_info.get("uuid", "")
     author_unaskable = False
     verdict = dossier.get("verdict") or {}
-    component_hints = {key: corro.get(key) for key in (
-        "file_components", "history_components", "significant_frame")}
-    component_hints["analysis"] = (verdict.get("product"), verdict.get("component"))
+    component_hints = {
+        "file_components": corro.get("file_components"),
+        "history_components": corro.get("history_components"),
+        "significant_frame": corro.get("significant_frame"),
+        "analysis": (verdict.get("product"), verdict.get("component")),
+    }
     if has_candidate:
         product, component = resolve_product_component(
             candidate, channel, uuid_info.get("product"), **component_hints)
@@ -3416,16 +3428,13 @@ def build_bug_preview(uuid_info, stack, dossier, related_bugs=None, other_app_bu
     # -- for the crash's own product too, as the filer does (a product overlay carries no mark
     # today, so `product=` changes nothing for Firefox).
     policy = config.get_agent_autofile(channel, product=uuid_info.get("product"))
-    suspected_regression = bool(is_suspected_regression(corro))
-    # AN `actionable` VERDICT CLAIMS NO REGRESSION, whatever the window says about its ORIGIN
-    # changeset (2026-09-17): no `regression` keyword, no `regressed_by`, no release marks (the
-    # prefix and the tracking ask both say "new regression"), and its own affirmative opener.
-    actionable = ((dossier.get("verdict") or {}).get("decision")) == "actionable"
+    actionable = verdict.get("decision") == "actionable"
+    candidate_bug = (candidate or {}).get("bug")
+    # Actionable bugs link a regressor only when we verified the origin of the failing check.
     if actionable:
-        suspected_regression = False
-    # May the bug make a STRUCTURED claim about the regressor at all: a candidate from outside
-    # this build's pushlog window is named in the prose and nowhere else.
-    link_regressor = bool(candidate and candidate.get("bug") and suspected_regression)
+        regression = bool(candidate_bug and added_crash_check(corro, candidate.get("node")))
+    else:
+        regression = is_suspected_regression(corro, candidate)
     # Does the crash report itself prove a memory-safety fault? Read from the PERSISTED flag the
     # deterministic gate wrote (`sensitive.py`), never recomputed and never from the model's
     # `failure_class` -- that label fires on 43 of 500 runs and on 2 of 11 new-bug filings, and
@@ -3536,13 +3545,7 @@ def build_bug_preview(uuid_info, stack, dossier, related_bugs=None, other_app_bu
         # --- metadata a create_bug needs / a hand-filed crash bug carries ---
         "version": _bug_version(channel),
         "type": "defect",
-        # `regression` ONLY when the candidate actually came from this build's pushlog window.
-        # The old justification here was "the whole pipeline only looks inside a build's pushlog
-        # window, so every candidate it names is a suspected regression" — measured over the
-        # first 22 filings, that held 3 times. The keyword drives release management's triage
-        # and uplift decisions, so claiming it for a changeset from 2022 (bug 2062119) is not a
-        # wording problem.
-        "keywords": (["crash", "regression"] if suspected_regression else ["crash"]),
+        "keywords": ["crash", "regression"] if regression else ["crash"],
         # Bugzilla's crash-signature field, same `[@ ...]` syntax as the title. This is what
         # makes the bug show up against the signature in Socorro and in BMO's crash queries.
         # ...except on a bucket bug, where the signature belongs to the tracker (Jens moved the
@@ -3562,9 +3565,8 @@ def build_bug_preview(uuid_info, stack, dossier, related_bugs=None, other_app_bu
         "bucket": ({"meta_bugs": meta_ids, "key": awaited.get("bucket") or ""}
                    if bucket else None),
         # The regression relation BMO's own tooling reads, and the one a triager expects to find
-        # on a regression bug. Gated on `link_regressor`, and a list because the field is one --
-        # the pipeline only ever names a single changeset.
-        "regressed_by": [candidate["bug"]] if link_regressor else [],  # noqa: E501 (candidate is set whenever link_regressor is)
+        # on a regression bug. The pipeline only ever names a single regressor.
+        "regressed_by": [candidate_bug] if regression and candidate_bug else [],
         "needinfo": ask,
         # Optional tracking nomination for the crash's own train.
         "tracking_flag": (_tracking_flag(version, channel)

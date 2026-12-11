@@ -96,14 +96,16 @@ def raw_file(path, rev, channel="nightly", retries=None, timeout=None):
     return _get(url, as_json=False, retries=retries, timeout=timeout)
 
 
-def annotate(path, rev, channel="nightly"):
+def annotate(path, rev, channel="nightly", ignore_whitespace=False):
     """Blame rows for a file AS OF ``rev`` (hg-edge ``json-annotate``): a list of
     ``{node, author, desc, lineno, line}`` dicts, or None. Provided for completeness /
-    reuse; the agent's line-blame goes through ``mcp__history__blame`` (also pinned)."""
+    reuse; the agent's line-blame goes through ``mcp__history__blame`` (also pinned).
+    ``ignore_whitespace`` skips whitespace-only and blank-line changes (hgweb's options)."""
     if not path or not rev:
         return None
     url = "{}/json-annotate/{}/{}".format(_edge_base(channel), rev, path.lstrip("/"))
-    data = _get(url, as_json=True)
+    params = {"ignorews": 1, "ignoreblanklines": 1} if ignore_whitespace else None
+    data = _get(url, params=params, as_json=True)
     if not isinstance(data, dict):
         return None
     return data.get("annotate") or []

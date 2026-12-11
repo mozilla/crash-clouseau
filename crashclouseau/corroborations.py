@@ -34,6 +34,18 @@ not fire). Enforcing at write time would mean touching fifty call sites in the g
 the refactor most likely to change behaviour while claiming not to.
 """
 
+from . import utils
+
+
+def added_crash_check(facts, node):
+    """Return the recorded check origin when it belongs to this changeset."""
+    origin = (facts or {}).get("candidate_adds_crash_reason") or {}
+    recorded = utils.short_rev(str(origin.get("node") or "").lower())
+    if recorded and utils.short_rev(str(node or "").lower()) == recorded:
+        return origin
+    return None
+
+
 # The five KINDS, which are about what a flag DOES to the run, not what it describes:
 #
 #   evidence     a fact the run established, recorded for the reader and for later measurement.
@@ -169,6 +181,11 @@ REGISTRY = {
         "Candidate timing: `{landed, days_before_build, predates_signature, older_sibling?}` "
         "from `orchestrator._actionable_origin_age_facts`. The filer checks this timing for "
         "the installation-floor waiver; sibling builds are excluded from `predates_signature`."),
+    "candidate_adds_crash_reason": (
+        "evidence", ("corroborations.py",),
+        "`{node, file, line}` where the candidate's diff adds the failing `MOZ_*` check "
+        "(`orchestrator._resolve_crash_check_origin`). The age gate skips the signature's "
+        "clocks and the bug links the candidate in `regressed_by` (bug 2104120)."),
     "origin_days_before_build": (
         "evidence", ("bugzilla_apply.py",),
         "Unrounded days from the origin's landing to the crash build, used for stale wakes."),

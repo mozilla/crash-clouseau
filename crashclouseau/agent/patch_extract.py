@@ -22,12 +22,13 @@ this module recomputes per run.
 from __future__ import annotations
 
 import re
-from collections import Counter
+from bisect import bisect_right
+from collections import Counter, defaultdict
 from dataclasses import dataclass, field
 
 from libmozdata.hgmozilla import RawRevision
 
-from crashclouseau import config
+from crashclouseau import config, utils
 from crashclouseau.logger import logger
 
 _DEFAULTS = {"diff_byte_cap": 1_000_000, "min_identifier_len": 3, "timeout_secs": 30}
@@ -47,6 +48,8 @@ class Hunk:
     enclosing_function: str = ""  # raw ``@@ ... @@ <ctx>`` suffix (may be empty)
     added_lines: list = field(default_factory=list)    # [(new_lineno, text)]
     deleted_lines: list = field(default_factory=list)  # [(old_lineno, text)]
+    # Each contiguous run of -/+ lines: ({old_lineno deleted}, {new_lineno added}).
+    blocks: list = field(default_factory=list)
 
 
 @dataclass
@@ -196,21 +199,29 @@ def parse_hunks(raw_diff_text):
                 new_start=new_ln,
                 enclosing_function=(hm.group(3) or "").strip(),
             )
+            block = None
             cur.hunks.append(hunk)
             i += 1
             continue
 
         if hunk is not None:
-            if line.startswith("+") and not line.startswith("+++"):
-                hunk.added_lines.append((new_ln, line[1:]))
-                new_ln += 1
-            elif line.startswith("-") and not line.startswith("---"):
-                hunk.deleted_lines.append((old_ln, line[1:]))
-                old_ln += 1
+            if line.startswith(("+", "-")):
+                if block is None:
+                    block = (set(), set())
+                    hunk.blocks.append(block)
+                if line.startswith("+"):
+                    hunk.added_lines.append((new_ln, line[1:]))
+                    block[1].add(new_ln)
+                    new_ln += 1
+                else:
+                    hunk.deleted_lines.append((old_ln, line[1:]))
+                    block[0].add(old_ln)
+                    old_ln += 1
             elif line.startswith(" "):
+                block = None
                 old_ln += 1
                 new_ln += 1
-            # "\ No newline at end of file" and blank separators: ignore
+            # The no-newline marker consumes no source line.
         i += 1
 
     for fd in files:
@@ -479,3 +490,192 @@ def extract(node, channel):
     return PatchExtraction(
         node=node, channel=channel, raw_diff=raw, files=parse_hunks(raw)
     )
+
+
+# --------------------------------------------------------------------------- #
+# Did this patch add the check that fails?
+# --------------------------------------------------------------------------- #
+# `MOZ_RELEASE_ASSERT(cond) (message)`, `MOZ_DIAGNOSTIC_ASSERT(cond)`, `MOZ_CRASH(message)`.
+_REASON_RE = re.compile(r"^(MOZ_[A-Z_]+)\((.*?)\)(?: \((.*)\))?$", re.S)
+_LITERALS_RE = re.compile(r'^(?:\s*"((?:[^"\\]|\\.)*)")+\s*$', re.S)
+_LITERAL_RE = re.compile(r'"((?:[^"\\]|\\.)*)"')
+_MIN_CHECK_LEN = 8
+
+
+def _crash_check(reason):
+    """``(macro, args)`` a source invocation must match, or ``None``. *args* holds the
+    whitespace-free condition and/or the message; vague checks give ``None``."""
+    m = _REASON_RE.match(str(reason or "").strip())
+    if not m:
+        return None
+    macro, inner, message = m.group(1), m.group(2).strip(), (m.group(3) or "").strip()
+    if macro == "MOZ_CRASH":
+        message = message or inner
+        return (macro, (("literal", message),)) if len(message) >= _MIN_CHECK_LEN else None
+    cond = _norm(inner)
+    if message:
+        return ((macro, (("expr", cond), ("literal", message)))
+                if len(message) >= _MIN_CHECK_LEN else None)
+    return (macro, (("expr", cond),)) if len(cond) >= _MIN_CHECK_LEN else None
+
+
+# Match complete non-code regions so their punctuation cannot affect the argument parser.
+_NON_CODE_RE = re.compile(
+    r'(?P<comment>//[^\n]*|/\*.*?(?:\*/|\Z))'
+    r'|(?<!\w)(?:u8|[uUL])?R"(?P<delimiter>[^()\\\s]{0,16})\(.*?(?:\)(?P=delimiter)"|\Z)'
+    r"""|"(?:\\.|[^"\\\n])*(?:"|$)|'(?:\\.|[^'\\\n])*(?:'|$)""",
+    re.S | re.M,
+)
+
+
+def _masks(text):
+    """Blank comments in the source and literals in the code mask, preserving offsets."""
+    source = list(text)
+    code = source.copy()
+    for match in _NON_CODE_RE.finditer(text):
+        start, end = match.span()
+        blank = re.sub(r"[^\n]", " ", match[0])
+        code[start:end] = blank
+        if match["comment"]:
+            source[start:end] = blank
+    return "".join(source), "".join(code)
+
+
+def _invocation_args(text, code, opening):
+    """Return the call's arguments and closing offset, or None for an incomplete call."""
+    args, depth = [], 0
+    start = opening + 1
+    for i in range(start, len(code)):
+        ch = code[i]
+        if ch in "([{":
+            depth += 1
+        elif ch in ")]}":
+            if depth == 0:
+                return (args + [text[start:i]], i) if ch == ")" else None
+            depth -= 1
+        elif ch == "," and depth == 0:
+            args.append(text[start:i])
+            start = i + 1
+    return None
+
+
+def _arg_matches(arg, want):
+    kind, value = want
+    if kind == "expr":
+        return _norm(arg) == value
+    return bool(_LITERALS_RE.match(arg)) and "".join(_LITERAL_RE.findall(arg)) == value
+
+
+def _matching_checks(check, text, code):
+    """Return one-based line spans for matching macro invocations."""
+    macro, wanted = check
+    newlines = [m.start() for m in re.finditer("\n", code)]
+    spans = []
+    for match in re.finditer(r"\b{}\s*\(".format(macro), code):
+        call = _invocation_args(text, code, match.end() - 1)
+        if call is None:
+            continue
+        args, end = call
+        if len(args) == len(wanted) and all(map(_arg_matches, args, wanted)):
+            spans.append((bisect_right(newlines, match.start()) + 1,
+                          bisect_right(newlines, end) + 1))
+    return spans
+
+
+def _blamed_checks(check, path, sites, node, channel):
+    """Yield the candidate's source lines for each matching invocation hit by a frame."""
+    from crashclouseau import hgedge, inspector
+
+    by_revision = defaultdict(set)
+    for line, uri in sites:
+        if isinstance(line, int) and line > 0:
+            _, rev = inspector.get_path_node(uri)
+            if rev:
+                by_revision[rev].add(line)
+
+    short = utils.short_rev(node.lower())
+    for rev, lines in by_revision.items():
+        rows = hgedge.annotate(path, rev, channel, ignore_whitespace=True) or []
+        text, code = _masks("\n".join((row.get("line") or "").rstrip("\n") for row in rows))
+        source_lines = text.split("\n")
+        for first, last in _matching_checks(check, text, code):
+            if lines.isdisjoint(range(first, last + 1)):
+                continue
+            targets = set()
+            for row, source in zip(rows[first - 1:last], source_lines[first - 1:last]):
+                if not source.strip():
+                    continue
+                owner = utils.short_rev((row.get("node") or "").lower())
+                target = row.get("targetline")
+                if owner != short or not isinstance(target, int) or target < 1:
+                    break
+                targets.add(target)
+            else:
+                if targets:
+                    yield targets
+
+
+def _check_changes(files, check, stack_paths, node, parent, channel):
+    """Read before/after checks in changed stack files and other possible sources of a move."""
+    from crashclouseau import hgedge
+
+    needles = [check[0]] + [_norm(value) for _, value in check[1]]
+    changes = {}
+    for fd in files:
+        if fd.filename not in stack_paths:
+            removed = _norm("".join(t for h in fd.hunks for _, t in h.deleted_lines)).replace('""', '')
+            if not any(n in removed for n in needles):
+                continue
+        old = ("" if fd.status == "added"
+               else hgedge.raw_file(fd.old_path or fd.filename, parent, channel))
+        new = "" if fd.status == "deleted" else hgedge.raw_file(fd.filename, node, channel)
+        if old is None or new is None:
+            return None
+        changes[fd.filename] = (_matching_checks(check, *_masks(old)),
+                                _matching_checks(check, *_masks(new)))
+    return changes
+
+
+def crash_check_origin(node, channel, reason, sites):
+    """Return the path and line where *node* introduced the check hit by a crash frame.
+
+    Use the crash build's blame to locate the invocation in the candidate. Verify that
+    its changed lines add the invocation without replacing an old copy, and that the
+    patch increases the number of copies across the files it might have moved one from.
+    *sites* maps source paths to (line, source URI) pairs in stack order.
+    """
+    from crashclouseau import sigage
+
+    check = _crash_check(reason)
+    if not check or not sites or not node:
+        return None
+
+    files = extract(node, channel).files
+    by_path = {fd.filename: fd for fd in files}
+    changes = None
+    macro = re.compile(r"\b{}\b".format(check[0]))
+    for path, frames in sites.items():
+        fd = by_path.get(path)
+        # A newly written invocation has its macro on an added line.
+        if fd is None or not any(macro.search(t) for h in fd.hunks for _, t in h.added_lines):
+            continue
+        for targets in _blamed_checks(check, path, frames, node, channel):
+            if changes is None:
+                parents = (sigage.json_rev(node, channel) or {}).get("parents") or []
+                if len(parents) != 1:
+                    return None
+                changes = _check_changes(files, check, sites, node, parents[0], channel)
+                if changes is None or sum(len(new) - len(old) for old, new in changes.values()) <= 0:
+                    return None
+
+            old, new = changes[path]
+            old_lines = {line for first, last in old for line in range(first, last + 1)}
+            for first, last in new:
+                span = range(first, last + 1)
+                if not targets.issubset(span):
+                    continue
+                removed = [deleted for h in fd.hunks for deleted, added in h.blocks
+                           if not added.isdisjoint(span)]
+                if removed and all(old_lines.isdisjoint(lines) for lines in removed):
+                    return {"file": path, "line": first}
+    return None
