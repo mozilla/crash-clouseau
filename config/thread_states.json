@@ -64,7 +64,7 @@
   "NtWaitForSingleObject < base::MessagePumpDefault::Run < MessageLoop::RunHandler < base::Thread::ThreadMain < (anonymous namespace)::ThreadFunc < BaseThreadInitThunk": 3,
   "NtWaitForSingleObject < nsNotifyAddrListener::Run < nsThreadPool::Run < NS_ProcessNextEvent < mozilla::ipc::MessagePumpForNonMainThreads::Run < MessageLoop::RunHandler": 3,
   "NtWaitForWorkViaWorkerFactory < TppWorkerThread < BaseThreadInitThunk < patched_BaseThreadInitThunk < RtlUserThreadStart": 18,
-  "PR_Poll < mozilla::net::nsSocketTransportService::Run < {virtual override thunk < nsThread::ProcessNextEvent < mozilla::ipc::MessagePumpForNonMainThreads::Run < MessageLoop::Run": 3,
+  "PR_Poll < mozilla::net::nsSocketTransportService::Run < mozilla::net::nsSocketTransportService::Run < nsThread::ProcessNextEvent < mozilla::ipc::MessagePumpForNonMainThreads::Run < MessageLoop::Run": 3,
   "PR_WaitCondVar < WatchdogMain < _pt_root": 4,
   "ZwRemoveIoCompletion < GetQueuedCompletionStatus < (anonymous namespace)::TargetEventsThread < BaseThreadInitThunk < patched_BaseThreadInitThunk < __RtlUserThreadStart": 8,
   "ZwRemoveIoCompletion < GetQueuedCompletionStatus < base::MessagePumpForIO::DoRunLoop < base::MessagePumpWin::Run < MessageLoop::RunHandler < base::Thread::ThreadMain": 10,

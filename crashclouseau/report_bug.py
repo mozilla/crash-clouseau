@@ -1671,23 +1671,41 @@ def bucket_title(dossier):
     return ""
 
 
-def build_bucket_opener(meta_bugs, signature):
+_RELATED_LEAD = " Other causes under the tracker mention the same code in "
+_RELATED_TAIL = " A fix there may cover those causes too."
+_RELATED_RE = re.compile(re.escape(_RELATED_LEAD) + r".*?" + re.escape(_RELATED_TAIL))
+
+
+def strip_related_causes(text):
+    """*text* without the related-causes sentences ``build_bucket_opener`` writes."""
+    return _RELATED_RE.sub("", str(text or ""))
+
+
+def build_bucket_opener(meta_bugs, signature, related=None):
     """The first line of a bucket bug: which tracker holds the signature and why this bug does
     not carry it. Jens's own opener on 2073426 reads "Bucket of bug 1866944, filed without
     signatures."; ours says the same and names the signature so the bug is still findable by
     text. Replaces the note that used to say "Filed here instead; please add it to the
-    tracker if it belongs" -- the filer now blocks the tracker itself."""
+    tracker if it belongs" -- the filer now blocks the tracker itself.
+
+    ``related`` contains tracker dependents and the work symbols they mention."""
     ids = [int(b["id"]) for b in (meta_bugs or []) if (b or {}).get("id")]
     if not ids:
         return ""
     sig = (signature or "").strip()
-    return (
+    text = (
         "Bucket of {}, filed without the signature: {} the [meta] tracker holding "
         "`[@ {}]`, and every cause of that main-thread wait shares the signature, so a bug "
         "carrying it would claim them all. This bug blocks the tracker and is about the one "
         "cause below."
     ).format(", ".join("bug {}".format(i) for i in ids),
              "that is" if len(ids) == 1 else "those are", sig)
+    if related:
+        causes = ", ".join(
+            "bug {} ({})".format(row["bug"], ", ".join("`{}`".format(s) for s in row["via"]))
+            for row in related)
+        text += _RELATED_LEAD + "{}.".format(causes) + _RELATED_TAIL
+    return text
 
 
 def build_actionable_comment(uuid_info, stack, dossier, details=None, stats=None, first=True,
@@ -3346,7 +3364,7 @@ def _bug_version(channel):
 def build_bug_preview(uuid_info, stack, dossier, related_bugs=None, other_app_bugs=None,
                       landing_unresolved=False, meta_bugs=None, never_comment=False,
                       incomplete_fix=None, restrict=False, stale=None, different_defect=None,
-                      pings=False):
+                      pings=False, bucket_related=None):
     """Build the crashstack preview and automatic filer's bug fields.
 
     Return ``None`` without a candidate node or ``incomplete_fix``. The preview includes
@@ -3355,7 +3373,8 @@ def build_bug_preview(uuid_info, stack, dossier, related_bugs=None, other_app_bu
 
     ``related_bugs`` and ``other_app_bugs`` explain unused venues. ``different_defect``
     adds the judge's ``{bug, reason}`` rejections. ``meta_bugs`` enables a bucket title,
-    opener and dependencies when ``bucket_title`` supplies a name.
+    opener and dependencies when ``bucket_title`` supplies a name; ``bucket_related`` adds the
+    tracker's other causes through the same code to the opener.
 
     Actionable previews omit regression claims. Other previews link a candidate bug in
     ``regressed_by`` only when ``is_suspected_regression`` accepts the corroborations.
@@ -3454,7 +3473,8 @@ def build_bug_preview(uuid_info, stack, dossier, related_bugs=None, other_app_bu
     awaited = corro.get("hang_awaited_work") or {}
     bucket_name = bucket_title(dossier) if meta_ids else ""
     bucket = bool(meta_ids and bucket_name)
-    opener = build_bucket_opener(meta_bugs, uuid_info.get("signature")) if bucket else None
+    opener = (build_bucket_opener(meta_bugs, uuid_info.get("signature"), bucket_related)
+              if bucket else None)
     own_train = _status_flag(version, channel)
     stale = stale if actionable else None
     away = policy.get("needinfo_away_days")

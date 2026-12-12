@@ -560,7 +560,7 @@ def build_spike_preview(brief, findings, *, product, component, person=None,
                         details=None, stack=None, link_regressor=False, grounded=True,
                         related_bugs=None, other_app_bugs=None, meta_bugs=None,
                         withhold=False, bucket_title=None, predating_bugs=None,
-                        landing_unresolved=False, different_defect=None):
+                        landing_unresolved=False, different_defect=None, bucket_related=None):
     """The bug the spike filer posts: ``build_bug_preview``'s shape, for the spike.
 
     ``bucket_title`` makes it a BUCKET BUG on a signature an open ``[meta]`` holds
@@ -572,7 +572,8 @@ def build_spike_preview(brief, findings, *, product, component, person=None,
     signature = (brief.get("signature") or "").strip()
     meta_ids = [int(b["id"]) for b in (meta_bugs or []) if (b or {}).get("id")]
     bucket = bool(meta_ids and bucket_title)
-    opener = report_bug.build_bucket_opener(meta_bugs, signature) if bucket else None
+    opener = (report_bug.build_bucket_opener(meta_bugs, signature, bucket_related)
+              if bucket else None)
     bucket_key = spike_bucket_key(brief) if bucket else ""
     author_display = report_bug._person_display(person) if person else None
     culprit = findings.culprit if findings is not None else None

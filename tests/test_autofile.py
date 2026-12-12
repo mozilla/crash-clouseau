@@ -881,20 +881,15 @@ class TestMetaBugsMakeBucketBugs(_Base):
         # unknown, stops at "already filed" exactly as before.
         bugzilla_apply._open_bugs_for_signature.return_value = [
             _bug(1866944, keywords=["meta"])]
-        bugzilla_apply.models.Dossier.already_filed_for_signature.return_value = {
-            "bug": 2071528, "uuid": "u-0",
-            "bucket": "CoCreateInstance | mozilla::widget::WinAudioSession::Start"}
-        other = {**_TITLED, "corroborations": {"hang_awaited_work": {
-            "bucket": "viaduct::client::Client::send_sync | viaduct::Request::send"}}}
+        prior = {"bug": 2071528, "uuid": "u-0", "bucket": "TaskA | CallA"}
+        lookup = bugzilla_apply.models.Dossier.already_filed_for_signature
+        lookup.side_effect = [None, prior, prior, prior]
+        other = dict(_TITLED, corroborations={"hang_awaited_work": {"bucket": "TaskB | CallB"}})
         res = self._file(dossier=other, comment_on_existing=False)
         self.assertEqual((res["filed"], res["mode"]), (True, "new_bug"), res)
-        bugzilla_apply.models.Dossier.already_filed_for_signature.assert_any_call(
-            _INFO["signature"],
-            bucket="viaduct::client::Client::send_sync | viaduct::Request::send",
-            bucket_title=_TITLED["verdict"]["title"],
-        )
-        same = {**_TITLED, "corroborations": {"hang_awaited_work": {
-            "bucket": "CoCreateInstance | mozilla::widget::WinAudioSession::Start"}}}
+        lookup.assert_called_once_with(_INFO["signature"], bucket="TaskB | CallB",
+                                       bucket_title=_TITLED["verdict"]["title"])
+        same = dict(_TITLED, corroborations={"hang_awaited_work": {"bucket": prior["bucket"]}})
         res = self._file(dossier=same, comment_on_existing=False)
         self.assertFalse(res["filed"])
         self.assertIn("already filed bug 2071528", res["skipped"])

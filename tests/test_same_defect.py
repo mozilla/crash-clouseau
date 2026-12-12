@@ -12,7 +12,7 @@ os.environ.setdefault("REDIS_URL", "redis://localhost:6379/0")
 import unittest  # noqa: E402
 from unittest import mock  # noqa: E402
 
-from crashclouseau import bugzilla_apply, config, report_bug, spikes  # noqa: E402
+from crashclouseau import bugzilla_apply, config, hang, report_bug, spikes  # noqa: E402
 from crashclouseau.agent import same_defect, spike_escalation as se  # noqa: E402
 from crashclouseau.agent.spike_agent import SpikeFindings  # noqa: E402
 from tests.test_autofile import _Base, _INFO, _bug, _cfg, _is_postgres  # noqa: E402
@@ -1032,6 +1032,16 @@ class TestBucketRanking(unittest.TestCase):
         self.assertIsNone(bugzilla_apply._awaited_thread(None))
 
 
+_PRINT_WORK = {"thread": {"frames": [
+    {"function": "mozilla::SpawnPrintBackgroundTask<Printer>::<lambda_1>::operator()()",
+     "filename": "widget/PrintBackgroundTask.h"},
+    {"function": "PrinterList::Refresh()", "filename": "widget/PrinterList.cpp"},
+    {"function": "Spooler::SendRequest()", "module": "rpcrt4.dll"},
+    {"function": "nsThreadPool::Run()", "filename": "xpcom/threads/nsThreadPool.cpp"},
+]}}
+_PRINT_RELATED = [{"bug": 2080828, "via": ["mozilla::SpawnPrintBackgroundTask"]}]
+
+
 class TestBucketBug(unittest.TestCase):
     _BUGS = [{"bug": 2080828, "summary": "nsPrinterCUPS blocks BgIOThreadPool shutdown",
               "status": "NEW", "signatures": [], "by_tracker": 1866944, "description": "cups"},
@@ -1041,7 +1051,7 @@ class TestBucketBug(unittest.TestCase):
 
     _LATER = {2013019: [{"author": "jstutte@mozilla.com", "text": "The libsecret cohort."}]}
 
-    def _run(self, answer, bugs=_BUGS, cfg=_SD_CFG, later=_LATER):
+    def _run(self, answer, bugs=_BUGS, cfg=_SD_CFG, later=_LATER, work=_WORK):
         async def run(*a, **k):
             return answer
         describe = mock.Mock(return_value={"signature": "Foo::Bar", "title": "",
@@ -1053,7 +1063,7 @@ class TestBucketBug(unittest.TestCase):
                                   return_value=later) as comments, \
                 mock.patch.object(same_defect, "run_same_defect", side_effect=run) as agent:
             out = bugzilla_apply._bucket_bug(
-                "Foo::Bar", [], [_META], _WORK, _BUCKET_TITLE,
+                "Foo::Bar", [], [_META], work, _BUCKET_TITLE,
                 dict(_INFO, node="abc", buildid=_BUILDID), cfg, describe)
         if bugs:
             self.assertEqual(lookup.call_args.args, ([1866944], "Firefox", _BUILDID))
@@ -1103,11 +1113,59 @@ class TestBucketBug(unittest.TestCase):
         agent.assert_not_called()
         describe.assert_not_called()
 
+    def test_only_the_bugs_own_code_counts_for_ranking_and_related_causes(self):
+        real, unrelated = self._BUGS
+        symbol, = _PRINT_RELATED[0]["via"]
+        opener = report_bug.build_bucket_opener([_META], "Foo::Bar", _PRINT_RELATED)
+        bugs = [dict(unrelated, bug=n, summary="Shutdown hangs", description=opener)
+                for n in range(1, _SD_CFG["max_bugs"] + 1)]
+        bugs.append(dict(real, description="Via `SpawnPrintBackgroundTask`."))
+        work = {"thread": {"frames": []}, "work_symbols": [symbol]}
+
+        (bug, check), agent, _ = self._run(
+            same_defect.SameDefect(bug=None, confidence="high"), bugs=bugs, work=work)
+
+        self.assertIsNone(bug)
+        self.assertEqual(check["related"], _PRINT_RELATED)
+        judged = agent.call_args.args[2]
+        self.assertEqual(judged[0]["bug"], real["bug"])
+        self.assertNotIn(symbol, judged[1]["description"])
+
     def test_a_failed_lookup(self):
         (bug, check), agent, _ = self._run(None, bugs=None)
         self.assertIsNone(bug)
         self.assertEqual(check["error"], bugzilla_apply._TRACKER_LOOKUP_FAILED)
         agent.assert_not_called()
+
+
+class TestRelatedBucketBugs(unittest.TestCase):
+    def setUp(self):
+        self.symbols = hang.summary_work_symbols(_PRINT_WORK)
+
+    def test_match_a_qualified_suffix(self):
+        bugs = [{"bug": 1, "summary": "`PrinterList::Refresh()` hangs."}]
+        self.assertEqual(bugzilla_apply._related_bucket_bugs(self.symbols, bugs),
+                         [{"bug": 1, "via": ["PrinterList::Refresh"]}])
+
+    def test_ignore_unrelated_symbols_and_thread_machinery(self):
+        bugs = [{"bug": 1, "summary": "Other::SpawnPrintBackgroundTask"},
+                {"bug": 2, "summary": "RestartSpawnPrintBackgroundTask"},
+                {"bug": 3, "summary": "Spooler::SendRequest and nsThreadPool::Run"}]
+        self.assertEqual(bugzilla_apply._related_bucket_bugs(self.symbols, bugs), [])
+
+    def test_ignore_work_named_by_a_majority_of_candidates(self):
+        bugs = [{"bug": 1, "summary": "mozilla::SpawnPrintBackgroundTask hangs"},
+                {"bug": 2, "description": "It comes from SpawnPrintBackgroundTask."},
+                {"bug": 3, "summary": "Shutdown hangs"}]
+        self.assertEqual(bugzilla_apply._related_bucket_bugs(self.symbols, bugs), [])
+
+    def test_use_main_thread_work_above_shutdown_machinery(self):
+        work = {"main": {"frames": [
+            {"function": "GraphicsCache::Clear()", "filename": "gfx/GraphicsCache.cpp"},
+            {"function": "nsObserverService::NotifyObservers()", "filename": "xpcom/Observer.cpp"},
+            {"function": "nsAppStartup::Quit()", "filename": "toolkit/AppStartup.cpp"},
+        ]}}
+        self.assertEqual(hang.summary_work_symbols(work), ["GraphicsCache::Clear"])
 
 
 class TestTheFilerOnABucket(_Base):
@@ -1153,13 +1211,14 @@ class TestTheFilerOnABucket(_Base):
         self.assertEqual(self.created, [])
 
     def test_a_new_cause_files_its_bucket_bug_and_records_the_check(self):
-        check = dict(self._CHECK, bug=None)
-        del check["tracker"]
+        check = {"bug": None, "related": _PRINT_RELATED}
         bugzilla_apply._bucket_bug.return_value = (None, check)
         res = self._file(dossier=self._DOSSIER)
         self.assertEqual((res["filed"], res["mode"]), (True, "new_bug"))
         self.assertEqual(res["same_defect_check"], check)
         self.assertEqual(len(self.created), 1)
+        self.assertEqual(report_bug.build_bug_preview.call_args.kwargs["bucket_related"],
+                         _PRINT_RELATED)
         bugzilla_apply._same_defect_bug.assert_not_called()
 
     def test_not_without_a_tracker_disabled_or_withheld(self):

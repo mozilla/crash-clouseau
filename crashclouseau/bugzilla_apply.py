@@ -37,6 +37,7 @@ import os
 import re
 import threading
 import time
+from collections import Counter
 from datetime import datetime, timedelta, timezone
 from itertools import islice
 
@@ -1357,29 +1358,6 @@ def _via_fields(venue):
     return {"venue_via_signature": via, "venue_via_relation": venue.get("via_relation")}
 
 
-def _bucket_of(dossier):
-    """The awaited-work bucket key of this crash (``hang.bucket_key`` via the orchestrator's
-    ``hang_awaited_work`` record), or ``""`` when the crash is not a hang whose awaited thread
-    was found."""
-    work = ((dossier or {}).get("corroborations") or {}).get("hang_awaited_work") or {}
-    return str(work.get("bucket") or "")
-
-
-def _different_bucket(prior, bucket):
-    """Was our earlier filing on this signature about a DIFFERENT bucket than *bucket*? Only
-    when both KEYS are known: an unknown on either side reads as the same bucket, so the one-
-    bug-per-signature stop keeps applying wherever the cohort cannot be told apart.
-
-    THE KEY ALONE, NEVER THE TITLE. A bucket title is the model's sentence (or the mechanism's
-    first sentence) and two runs on one cause write two of them, so "the titles differ" is not
-    "the causes differ"; read as a difference it would file the same cause twice. A non-hang
-    bucket bug has no key and is therefore one bug per signature (the lookup in
-    ``models.Dossier.already_filed_for_signature`` matches any prior filing for it)."""
-    previous = str((prior or {}).get("bucket") or "")
-    bucket = str(bucket or "")
-    return bool(previous and bucket and previous != bucket)
-
-
 def _split_by_application(bugs, product):
     """``(venues, other_app)`` — the open bugs that can be about a *product* crash, and the
     ones that belong to a different application built on Gecko.
@@ -2587,7 +2565,7 @@ def _rows_with_description(ids):
         rows = _crash_bug_rows(ids[i:i + _ROWS_PER_READ], extra_fields="description")
         if rows is None:
             return None
-        out += rows
+        out.extend(rows)
     return out
 
 
@@ -2670,9 +2648,9 @@ def _stem(path):
     return os.path.basename(str(path or "")).split(".")[0]
 
 
-def _bucket_terms(crash, work):
+def _bucket_terms(crash, work, symbols=()):
     """Extract identifiers from stacks, files and code spans, excluding wait target/name terms."""
-    parts = []
+    parts = list(symbols)
     for key in ("title", "mechanism", "data_flow"):
         parts += _CODE_RE.findall(crash.get(key) or "")
     frames = (crash.get("awaited") or {}).get("frames") or crash.get("frames") or []
@@ -2684,17 +2662,24 @@ def _bucket_terms(crash, work):
     return {t.lower() for t in _TERM_RE.findall(" ".join(parts))} - common
 
 
+def _rare_term_counts(hits):
+    """Count terms found in up to half the candidates, allowing a single candidate."""
+    limit = max(1, len(hits) // 2)
+    counts = Counter(t for terms in hits for t in terms)
+    return {t: count for t, count in counts.items() if count <= limit}
+
+
 def _rank_bucket_candidates(terms, bugs):
     """Rank by rare terms in summaries, then comment 0; preserve ties.
 
-    Ignore terms found in more than half the summaries or descriptions, respectively."""
+    Score uncommon terms within the summaries and descriptions separately."""
     import math
 
     def scores(texts):
         hits = [{t for t in terms if t in text} for text in texts]
-        df = {t: sum(t in h for h in hits) for t in terms}
+        df = _rare_term_counts(hits)
         n = len(texts)
-        return [sum(math.log((n + 1) / df[t]) for t in h if 2 * df[t] <= n) for h in hits]
+        return [sum(math.log((n + 1) / df[t]) for t in h if t in df) for h in hits]
 
     summary = scores([_squashed(b.get("summary")) for b in bugs])
     body = scores([_squashed(b.get("description")) for b in bugs])
@@ -2710,22 +2695,58 @@ def _awaited_thread(work):
     return None
 
 
+_MAX_RELATED = 3
+_MIN_RELATED_TERM = 10
+_QUALIFIED_NAME_RE = re.compile(r"\b[a-z_]\w*(?:::[a-z_]\w*)*")
+
+
+def _related_bucket_bugs(symbols, bugs):
+    """Return tracker candidates that name uncommon work symbols."""
+    terms = {}
+    for symbol in symbols:
+        parts = symbol.lower().split("::")
+        suffixes = ("::".join(parts[i:]) for i in range(len(parts)))
+        terms[symbol] = {s for s in suffixes if len(s.replace("::", "")) >= _MIN_RELATED_TERM}
+    if not terms:
+        return []
+    hits = []
+    for bug in bugs:
+        text = "{}\n{}".format(bug.get("summary") or "", bug.get("description") or "")
+        names = set(_QUALIFIED_NAME_RE.findall(text.lower()))
+        hits.append([symbol for symbol, suffixes in terms.items() if suffixes & names])
+    rare = _rare_term_counts(hits)
+    out = []
+    for bug, matched in zip(bugs, hits):
+        via = [symbol for symbol in matched if symbol in rare]
+        if via:
+            out.append({"bug": bug["bug"], "via": via})
+    return out[:_MAX_RELATED]
+
+
 def _bucket_bug(signature, frames, meta_bugs, work, title, info, cfg, describe):
     """Compare this bucket with the trackers' dependency candidates.
 
     Return ``(bug or None, check or None)``. Matches record ``tracker`` in the check;
-    failed dependency or comment reads set its ``error`` to ``_TRACKER_LOOKUP_FAILED``."""
-    bugs = _bucket_candidates([b["id"] for b in meta_bugs], info.get("product"),
-                              info.get("buildid"))
-    if bugs is None:
+    failed dependency or comment reads set its ``error`` to ``_TRACKER_LOOKUP_FAILED``. With no
+    match, ``related`` lists the other causes that name the same code
+    (``_related_bucket_bugs``)."""
+    from crashclouseau import hang, report_bug
+
+    candidates = _bucket_candidates([b["id"] for b in meta_bugs], info.get("product"),
+                                    info.get("buildid"))
+    if candidates is None:
         return None, {"regressor": None, "error": _TRACKER_LOOKUP_FAILED}
-    if not bugs:
+    if not candidates:
         return None, None
+    # The generated opener names other bugs' code. Strip it before ranking or comparison.
+    candidates = [dict(b, description=report_bug.strip_related_causes(b.get("description")))
+                  for b in candidates]
     crash = dict(describe(), title=title)
     awaited = _awaited_thread(work)
     if awaited:
         crash["awaited"] = awaited
-    bugs = _rank_bucket_candidates(_bucket_terms(crash, work), bugs)[:cfg["max_bugs"]]
+    symbols = hang.summary_work_symbols(work)
+    bugs = _rank_bucket_candidates(_bucket_terms(crash, work, symbols), candidates)[:cfg["max_bugs"]]
     later = _later_comments([b["bug"] for b in bugs])
     if later is None:
         return None, {"regressor": None, "error": _TRACKER_LOOKUP_FAILED}
@@ -2733,6 +2754,10 @@ def _bucket_bug(signature, frames, meta_bugs, work, title, info, cfg, describe):
     bug, check = _match_same_defect(signature, frames, None, info, cfg, lambda: crash, bugs=bugs)
     if bug is not None:
         check["tracker"] = next(b["by_tracker"] for b in bugs if b["bug"] == bug)
+    elif check is not None:
+        related = _related_bucket_bugs(symbols, candidates)
+        if related:
+            check["related"] = related
     return bug, check
 
 
@@ -3661,27 +3686,19 @@ def _autofile_bug(uuid, uuid_info, stack, dossier, verdict, confidence, floor_wa
     # A BUCKET-HOLDER SIGNATURE -- one an open ``[meta]`` tracker carries -- takes one bug PER
     # BUCKET, not one per signature (:jstutte, bugs 2073349 c1 and 2069191 c5, 2026-09-18): the
     # main-thread wait it names is shared by every cause under it, and the tracker exists so
-    # that each cause gets its own bug, without the signature, blocking it. So a prior filing of
-    # ours on the signature is a stop only when it was about THIS bucket -- or when neither
-    # bucket is known, which fails toward the stop as every dedup here does. The bucket is the
-    # awaited thread's key (``hang.bucket_key``, stamped by the orchestrator as
-    # ``hang_awaited_work``) and was recorded on the earlier filing (``bucket`` below); on
-    # 2071528 the second analysis was a different cohort (`nsSegmentedBuffer::Clear`) and went
-    # onto the audio-session bucket bug as a comment, which is the mix-up this avoids.
-    held_by_meta = bool(_split_out_metas(
-        _split_by_application(existing, uuid_info.get("product"))[0])[1])
-    this_bucket = _bucket_of(dossier)
+    # that each cause gets its own bug, without the signature. Scope prior filings to this
+    # bucket so a filing for a different cause does not stop us.
+    venues, other_app = _split_by_application(existing, product)
+    venues, meta_bugs = _split_out_metas(venues)
+    work = ((dossier or {}).get("corroborations") or {}).get("hang_awaited_work") or {}
     from crashclouseau import report_bug
 
-    this_bucket_title = report_bug.bucket_title(dossier) if held_by_meta else ""
-    # On a bucket-holder signature, ask the database for THIS bucket. The old signature-only
-    # query always returned the oldest filing, so after A and B had both been filed a second B
-    # compared itself with A and was filed again. Unknown historical identities still fail
-    # closed inside the query.
+    this_bucket_title = report_bug.bucket_title(dossier) if meta_bugs else ""
+    # The query handles both historical spellings and missing identities.
     prior_sig = models.Dossier.already_filed_for_signature(
-        signature, bucket=this_bucket or None, bucket_title=this_bucket_title or None
-    ) if held_by_meta else models.Dossier.already_filed_for_signature(signature)
-    if not prior_sig and not held_by_meta:
+        signature, bucket=work.get("bucket") or None, bucket_title=this_bucket_title or None
+    ) if meta_bugs else models.Dossier.already_filed_for_signature(signature)
+    if not prior_sig and not meta_bugs:
         # ...OR UNDER ONE OF ITS OTHER NAMES. 2072875 and 2073159 were DUPs of our own 2072488,
         # the Linux and Fenix spellings of the Windows name we had filed restricted two days
         # earlier -- invisible to the anonymous venue search AND to this exact-signature query.
@@ -3690,11 +3707,6 @@ def _autofile_bug(uuid, uuid_info, stack, dossier, verdict, confidence, floor_wa
             if hit:
                 prior_sig = dict(hit, via_signature=other) if isinstance(hit, dict) else hit
                 break
-    if prior_sig and held_by_meta and _different_bucket(prior_sig, this_bucket):
-        logger.info("autofile: our bug %s on %r is bucket %r; this crash is bucket %r of a "
-                    "signature held by a [meta] tracker -- a bucket bug may be filed for %s",
-                    prior_sig.get("bug"), signature, prior_sig.get("bucket"), this_bucket, uuid)
-        prior_sig = None
     if prior_sig and (actionable or config.comment_mode(cfg["comment_on_existing"]) != "comment"):
         logger.info("autofile: already filed bug %s for %r on %s (from %s) — not filing "
                     "again for %s", prior_sig.get("bug") or "?", signature, channel or "?",
@@ -3717,7 +3729,7 @@ def _autofile_bug(uuid, uuid_info, stack, dossier, verdict, confidence, floor_wa
     # a venue, however well it matches (``_split_by_application``) — and it must not read as
     # "an open bug exists" to the check below either, or a Thunderbird-only match would skip
     # the filing outright.
-    existing, other_app = _split_by_application(existing, uuid_info.get("product"))
+    existing = venues
     if other_app:
         logger.info("autofile: open bug(s) %s reference this signature but belong to another "
                     "application (%s) — not a venue for a %s crash",
@@ -3727,7 +3739,6 @@ def _autofile_bug(uuid, uuid_info, stack, dossier, verdict, confidence, floor_wa
     # A ``[meta]`` tracker is not a venue either, for the same reason and with the same
     # treatment: it is dropped BEFORE the kill-switch below, because "an open bug exists, do
     # not write" means an open bug we could have written IN (``_split_out_metas``).
-    existing, meta_bugs = _split_out_metas(existing)
     if meta_bugs:
         logger.info("autofile: open bug(s) %s reference this signature but are [meta] trackers "
                     "— not a venue for a crash report", [b["id"] for b in meta_bugs])
@@ -3966,7 +3977,7 @@ def _autofile_bug(uuid, uuid_info, stack, dossier, verdict, confidence, floor_wa
     # build_bug_preview`'s bucket mode: named for its cause, no `cf_crash_signature`, blocks the
     # tracker). An actionable bucket needs the deterministic awaited-work title; without it we
     # would file another catch-all. Other verdicts retain `report_bug.bucket_title`'s fallbacks.
-    if bug_id is None and meta_bugs and not report_bug.bucket_title(dossier):
+    if bug_id is None and meta_bugs and not this_bucket_title:
         tracker = meta_bugs[0]["id"]
         logger.info("autofile: %r is held by [meta] bug %s and the verdict names no bucket to "
                     "file -- not filing a signature-titled bug for %s", signature, tracker, uuid)
@@ -3981,8 +3992,7 @@ def _autofile_bug(uuid, uuid_info, stack, dossier, verdict, confidence, floor_wa
     if bug_id is None and meta_bugs and sd_cfg["enabled"] and not (withheld or incomplete_fix):
         tracked, same_defect_check = _bucket_bug(
             signature, (stack or {}).get("frames"), meta_bugs,
-            ((dossier or {}).get("corroborations") or {}).get("hang_awaited_work"),
-            report_bug.bucket_title(dossier), uuid_info, sd_cfg,
+            work, this_bucket_title, uuid_info, sd_cfg,
             lambda: _dossier_crash(uuid, signature, dossier, stack))
         metas = [b["id"] for b in meta_bugs]
         if (same_defect_check or {}).get("error") == _TRACKER_LOOKUP_FAILED:
@@ -4029,6 +4039,7 @@ def _autofile_bug(uuid, uuid_info, stack, dossier, verdict, confidence, floor_wa
             incomplete_fix=incomplete_fix,
             restrict=restricted is not None,
             different_defect=different if bug_id is None else None,
+            bucket_related=(same_defect_check or {}).get("related"),
             pings=True,
         )
     except Exception as exc:

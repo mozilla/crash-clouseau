@@ -3634,12 +3634,16 @@ class Dossier(db.Model):
             bucket_path = fb["bucket"].astext
             title_path = fb["bucket_title"].astext
             if bucket:
+                from crashclouseau import hang
+
                 unknown = and_(
                     or_(bucket_path.is_(None), bucket_path == ""),
                     or_(title_path.is_(None), title_path == ""),
                 )
-                q = q.filter(or_(bucket_path == bucket, unknown))
-                q = q.order_by(case((bucket_path == bucket, 0), else_=1), Dossier.id)
+                # The key as it was spelled before a cleaning change is the same bucket.
+                same = bucket_path.in_(sorted(hang.bucket_aliases(bucket)))
+                q = q.filter(or_(same, unknown))
+                q = q.order_by(case((same, 0), else_=1), Dossier.id)
             elif bucket_title:
                 q = q.order_by(case((title_path == bucket_title, 0), else_=1), Dossier.id)
             else:
@@ -5159,7 +5163,9 @@ class SpikeEscalation(db.Model):
             bucket = str(bucket or "")
             bucket_title = str(bucket_title or "")
             if bucket:
-                q = q.filter(bucket_path == bucket)
+                from crashclouseau import hang
+
+                q = q.filter(bucket_path.in_(sorted(hang.bucket_aliases(bucket))))
             elif bucket_title:
                 q = q.order_by(case((title_path == bucket_title, 0), else_=1))
             row = q.order_by(SpikeEscalation.created.desc()).first()

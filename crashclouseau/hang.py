@@ -37,12 +37,15 @@ threads per report, two of them on the printer mutex), Windows 8/40 in the audio
 connect, 7/40 in the taskbar pin, 5/40 in Suggest/viaduct too. Thread names are what Linux
 leaves of them: 15 bytes, middle elided (``BgIOThr~ool #15`` for ``BgIOThreadPool #15``).
 """
+import itertools
 import json
 import os
 import re
 
 MAX_FRAMES = 16
 _MAX_TITLE = 200
+_MAX_BUCKET_KEY = 400
+_MAX_WORK_SYMBOLS = 40
 
 # The innermost entry of `xpcom_spin_event_loop_stack` names what the main thread waits for.
 # `nsThreadPool::ShutdownWithTimeout <pool>` carries the pool's name since bug 1976556 (2025-07);
@@ -284,13 +287,14 @@ def _function(frame):
     return str((frame or {}).get("function") or "").strip()
 
 
-_UNKNOWN_RE = re.compile(r"<unknown in [^<>]+>")
+# Socorro's placeholders for an unsymbolised frame and for a PLT stub.
+_PLACEHOLDER_RE = re.compile(r"<(?:(?P<plt>\.plt ELF section)|unknown) in [^<>]+>")
 
 
 def _symbol(frame):
-    """Treat Socorro's unsymbolised-frame placeholder as a missing function."""
+    """Treat Socorro placeholders as missing functions."""
     fn = _function(frame)
-    return "" if _UNKNOWN_RE.fullmatch(fn) else fn
+    return "" if _PLACEHOLDER_RE.fullmatch(fn) else fn
 
 
 def _label(frame):
@@ -314,9 +318,12 @@ def is_plumbing(frame):
 
 
 def is_transparent(frame):
-    """Whether work extraction skips this syscall stub or unsymbolised OS frame."""
-    fn = _symbol(frame)
-    if fn:
+    """Whether work extraction skips this syscall stub, PLT stub or unsymbolised OS frame."""
+    fn = _function(frame)
+    placeholder = _PLACEHOLDER_RE.fullmatch(fn)
+    if placeholder and placeholder["plt"]:
+        return True
+    if fn and not placeholder:
         return bool(_STUB_RE.match(fn))
     return bool(_OS_MODULE_RE.match(str((frame or {}).get("module") or "").strip()))
 
@@ -412,8 +419,7 @@ def main_summary(raw):
     if not found:
         return None
     work = found["frames"]
-    outer = [f for f in work if not _GLUE_RE.search(_label(f))] or work
-    what, call = clean_symbol(_label(outer[-1])), clean_symbol(_label(work[0]))
+    what, call = _work_labels(work)
     machinery = clean_symbol(_label(found["machinery"]))
     machinery_frames = [f for f in kept[:60] if is_machinery(f)]
     title = "{} during {}".format(what, machinery)
@@ -430,6 +436,7 @@ def main_summary(raw):
             "work_lines": _frame_lines(work),
             "machinery_lines": _frame_lines(machinery_frames),
             "bucket": bucket_key(work),
+            "work_symbols": work_symbols(work),
             "files": sorted({_frame_path(f.get("file")) for f in work if _frame_path(f.get("file"))}),
             "title": title[:_MAX_TITLE]}
 
@@ -603,18 +610,26 @@ def work_and_call(frames):
     """Return cleaned outermost and innermost work labels, or ``("", "")``.
     Prefer an outer label outside language glue. The inner label is not necessarily
     the blocking operation; inspect the full stack to establish that."""
-    work = work_frames(frames)
+    return _work_labels(work_frames(frames))
+
+
+def _work_labels(work):
     if not work:
         return "", ""
-    outer = [f for f in work if not _GLUE_RE.search(_label(f))] or work
-    return clean_symbol(_label(outer[-1])), clean_symbol(_label(work[0]))
+    labels = [_label(f) for f in work]
+    outer = next((label for label in reversed(labels) if not _GLUE_RE.search(label)), labels[-1])
+    return clean_symbol(outer), clean_symbol(labels[0])
 
 
 def identity(symbol):
     """A symbol as a bucket KEY wants it: cleaned, then with every generic marker dropped.
     Windows symbolises a generic method's instantiation (``ingest<T>``) where macOS shows
     ``ingest`` (ca4f5fe5 vs 37d5021a), and an identity must not depend on which."""
-    return clean_symbol(symbol).replace("<T>", "").strip()
+    return _without_generics(clean_symbol(symbol))
+
+
+def _without_generics(label):
+    return label.replace("<T>", "").strip()
 
 
 def bucket_key(frames):
@@ -626,17 +641,43 @@ def bucket_key(frames):
     inlined away and shows ``fetch_changeset`` instead, so a first-three-frames key read three
     different cohorts. The runnable's entry and the blocking call are what survive inlining,
     and they are what the title says too."""
-    what, call = (identity(x) for x in work_and_call(frames))
+    return _bucket_key(*work_and_call(frames))
+
+
+def _bucket_key(what, call):
+    return _format_bucket_key(_without_generics(what), _without_generics(call))
+
+
+def _format_bucket_key(what, call):
     if not what:
         return ""
-    return (what if call == what else "{} | {}".format(what, call))[:400]
+    return (what if call == what else "{} | {}".format(what, call))[:_MAX_BUCKET_KEY]
+
+
+# The old cleaning spelled a Windows lambda frame `F<A>::<lambda_1>::operator()` as
+# `F::::operator` in a key; it is `F` now. A filing keyed before the change is the same bucket.
+_LEGACY_LAMBDA = "::::operator"
+
+
+def bucket_aliases(key):
+    """*key* and its spellings under the old lambda cleaning, for matching stored filings."""
+    key = str(key or "")
+    if not key:
+        return set()
+    what, _, call = key.partition(" | ")
+    if " | " in call:
+        return {key}
+    base = [label.removesuffix(_LEGACY_LAMBDA) for label in (what, call or what)]
+    spellings = [(side, side + _LEGACY_LAMBDA) for side in base]
+    return {key} | {_format_bucket_key(*parts) for parts in itertools.product(*spellings)}
 
 
 def bucket_title(frames, target):
-    """``<work> blocks <pool> shutdown inside <call>`` -- the shape :jstutte gave the two bucket
-    bugs he wrote from our reports (2071528 retitled 2026-09-14, 2073426 filed 2026-09-18) -- or
-    ``""`` when the awaited thread has no work frame to name (see ``work_and_call``)."""
-    what, call = work_and_call(frames)
+    """Name the awaited work, the shutdown target and the call on the stack."""
+    return _bucket_title(*work_and_call(frames), target)
+
+
+def _bucket_title(what, call, target):
     if not what or not target:
         return ""
     name = target.get("name") or ("thread pool" if target.get("kind") == "pool" else "thread")
@@ -688,13 +729,15 @@ def awaited_summary(raw):
            "exited": len(exited)}
     if busy:
         head = busy[0]
-        frames = head["reliable"]
+        work = work_frames(head["reliable"])
+        what, call = _work_labels(work)
         out["thread"] = _displayed(head)
-        out["bucket"] = bucket_key(frames)
+        out["bucket"] = _bucket_key(what, call)
         # The WORK frames' files only: the thread-start and event-loop files under them are on
         # every thread in the process and say nothing about this one.
-        out["files"] = sorted({f["filename"] for f in work_frames(frames) if f.get("filename")})
-        out["title"] = bucket_title(frames, target)
+        out["files"] = sorted({f["filename"] for f in work if f.get("filename")})
+        out["title"] = _bucket_title(what, call, target)
+        out["work_symbols"] = work_symbols(work)
         out["other_busy"] = [{"index": t["index"], "name": t["name"],
                               "bucket": bucket_key(t["reliable"])} for t in busy[1:4]]
         return out
@@ -706,7 +749,7 @@ def awaited_summary(raw):
         out["bucket"] = "unjoined | {}".format(base)
         if main is not None and main.get("bucket"):
             out["bucket"] += " | {}".format(main["bucket"])
-        out["bucket"] = out["bucket"][:400]
+        out["bucket"] = out["bucket"][:_MAX_BUCKET_KEY]
         if main is not None:
             out["main"] = main
             out["files"] = main["files"]
@@ -729,6 +772,35 @@ _BUG_RE = re.compile(r"\bbug[ \t]*([0-9]+)", re.I)
 _EMAIL_RE = re.compile(r"<([^<>@\s]+@[^<>\s]+)>")
 
 
+def work_source_path(frame):
+    """Return the Mozilla source path from a raw frame or a normalized row."""
+    path = frame.get("filename") or _frame_path(frame.get("file"))
+    return "" if path.startswith(_NOT_OURS) else path
+
+
+def work_symbols(work):
+    """Return unique source symbols from the extracted work frames in stack order."""
+    symbols = dict.fromkeys(identity(f.get("function")) for f in work if work_source_path(f))
+    symbols.pop("", None)
+    return list(symbols)[:_MAX_WORK_SYMBOLS]
+
+
+def summary_work_symbols(summary):
+    """Return saved work symbols, or recover them from an older summary's display frames."""
+    summary = summary or {}
+    thread = summary.get("thread")
+    source = summary if thread else summary.get("main") or {}
+    symbols = source.get("work_symbols")
+    if symbols is not None:
+        return symbols
+    if thread:
+        unreliable = set(thread.get("unreliable") or ())
+        frames = [f for f in thread.get("frames") or []
+                  if isinstance(f, dict) and f.get("stackpos") not in unreliable]
+        return work_symbols(work_frames(frames))
+    return work_symbols((main_work(source.get("frames")) or {}).get("frames", []))
+
+
 def work_frame_candidates(frames):
     """Work frames to try for deterministic blame routing, best first.
 
@@ -738,8 +810,7 @@ def work_frame_candidates(frames):
     outer = [f for f in work if not _GLUE_RE.search(_label(f))] or work
     out = []
     for f in reversed(outer):
-        path = _frame_path(f.get("file"))
-        if not path or not f.get("line") or path.startswith(_NOT_OURS):
+        if not f.get("line") or not work_source_path(f):
             continue
         out.append(f)
         if len(out) >= _ORIGIN_ATTEMPTS:

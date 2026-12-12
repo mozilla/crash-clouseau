@@ -776,6 +776,18 @@ class TestTheFiledBugJsonbHalf(_Base):
         found = models.Dossier.already_filed_for_signature(legacy, bucket="bucket D")
         self.assertEqual((found["bug"], found.get("bucket")), ("2073349", None))
 
+    def test_bucket_lookup_finds_a_filing_keyed_by_the_old_lambda_spelling(self):
+        """The Windows spooler stack keyed `F::::operator | call` before the lambda cleaning
+        and `F | call` after it; a filing made under the old spelling is the same bucket."""
+        sig = "{}::old-lambda-key".format(self.SIG)
+        old = "mozilla::SpawnPrintBackgroundTask::::operator | LRPC_BASE_CCALL::DoSendReceive"
+        self._filed("bta-0125-aaaa-bbbb-ccccddddeeee", self.nightly,
+                    dict(self._info(2104598, sig), bucket=old, bucket_title="Print title"),
+                    sigid=models.Signature.get_id(sig))
+        found = models.Dossier.already_filed_for_signature(
+            sig, bucket="mozilla::SpawnPrintBackgroundTask | LRPC_BASE_CCALL::DoSendReceive")
+        self.assertEqual((found["bug"], found["bucket"]), ("2104598", old))
+
     def test_already_filed_for_signature_blocks_the_second_bug(self):
         """FIXED. The guard used to be called `channel=channel`, so it could only ever see
         filings from the SAME channel — and the population it was measured on is entirely

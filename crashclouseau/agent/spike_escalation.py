@@ -2100,7 +2100,9 @@ def _own_filings(signatures):
 def _matches_bucket(record, bucket, bucket_title):
     """Match the current bucket by key, or by title if it has no key."""
     if bucket:
-        return str(record.get("bucket") or "") == bucket
+        from crashclouseau import hang
+
+        return str(record.get("bucket") or "") in hang.bucket_aliases(bucket)
     return bool(bucket_title) and str(record.get("bucket_title") or "") == bucket_title
 
 
@@ -2584,7 +2586,8 @@ def file_spike_bug(esc, brief, findings, grounded=True):
                 related_bugs=related or None, other_app_bugs=other_app or None,
                 meta_bugs=meta_bugs or None, withhold=withheld, bucket_title=bucket_title,
                 predating_bugs=predating or None, landing_unresolved=landing_unresolved,
-                different_defect=different or None)
+                different_defect=different or None,
+                bucket_related=(result.get("same_defect_check") or {}).get("related"))
             preview["comment"] = _without_withdrawn(preview["comment"], withdrawn, screened)
             if withheld and not preview.get("groups"):
                 return dict(result, skipped="{} and no security group for product {!r}".format(

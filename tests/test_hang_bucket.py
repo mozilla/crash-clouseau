@@ -369,6 +369,46 @@ class TestAwaitedWork(unittest.TestCase):
                   _f("<unknown in rpcrt4.dll>", "rpcrt4.dll")]
         self.assertEqual(hang.work_and_call(frames), ("rpcrt4.dll", "rpcrt4.dll"))
 
+    def test_old_lambda_key_spellings_are_aliases(self):
+        key = "RunTask | WaitForResult"
+        old = "RunTask::::operator | WaitForResult"
+        aliases = {key, old, "RunTask | WaitForResult::::operator",
+                   "RunTask::::operator | WaitForResult::::operator"}
+        self.assertEqual(hang.bucket_aliases(key), aliases)
+        self.assertEqual(hang.bucket_aliases(old), aliases)
+
+    def test_old_lambda_key_when_both_ends_normalize_to_the_same_function(self):
+        frames = [_f("RunTask()"), _f("RunTask::<lambda_1>::operator()()")]
+        self.assertIn("RunTask::::operator | RunTask", hang.bucket_aliases(hang.bucket_key(frames)))
+
+    def test_a_plt_stub_is_skipped(self):
+        # `<.plt ELF section in libxul.so>` cleaned to `<T>` like `<unknown in X>` did.
+        plt = _f("<.plt ELF section in libxul.so>", "libxul.so")
+        self.assertTrue(hang.is_transparent(plt))
+        frames = [_f("__libc_poll", "libc.so.6"), plt,
+                  _f("nsFoo::Poll()", "libxul.so", "xpcom/Foo.cpp", 3)]
+        self.assertEqual(hang.work_and_call(frames), ("nsFoo::Poll", "nsFoo::Poll"))
+
+    def test_the_work_symbols_come_from_the_whole_stack(self):
+        # Pad the Suggest stack so its work lies past the printed frames.
+        pad = [_f("PR_Read", "libnss3.dylib")] * hang.MAX_FRAMES
+        deep = dict(_SUGGEST, frames=pad + _SUGGEST["frames"])
+        s = hang.awaited_summary(_hang([deep]))
+        printed = {f["function"] for f in s["thread"]["frames"]}
+        self.assertFalse(any("ingest" in f for f in printed))
+        self.assertIn("suggest::store::SuggestStoreInner::ingest", s["work_symbols"])
+        self.assertNotIn("nsThreadPool::Run", s["work_symbols"])
+
+    def test_the_socket_threads_poll_is_still_a_common_state(self):
+        # The shipped table spelled the thunk `{virtual override thunk`; it names the method now.
+        frames = [_f(f, "libxul.so") for f in (
+            "PR_Poll", "mozilla::net::nsSocketTransportService::Run()",
+            "{virtual override thunk({offset(-32)}, mozilla::net::nsSocketTransportService::"
+            "Run())}", "nsThread::ProcessNextEvent(bool, bool*)",
+            "mozilla::ipc::MessagePumpForNonMainThreads::Run(base::MessagePump::Delegate*)",
+            "MessageLoop::Run()")]
+        self.assertIn(hang.state_key(frames), hang.common_states())
+
     def test_lambda_spellings_share_the_enclosing_function(self):
         enclosing = "nsWindow::Update<Mode>"
         self.assertEqual(hang.clean_symbol(enclosing + "::<lambda_1>::operator()::"
@@ -886,7 +926,11 @@ _UI = {"uuid": "37d5021a", "signature": _SIG, "channel": "release", "product": "
        "version": "155.0.1", "buildid": "20260903215306"}
 
 
-def _preview(dossier, meta_bugs=None, ui=_UI):
+_RELATED_INGEST = [{"bug": 2073427, "via": ["suggest::store::SuggestStoreInner::ingest"]}]
+_RELATED_INGEST_TEXT = "bug 2073427 (`suggest::store::SuggestStoreInner::ingest`)"
+
+
+def _preview(dossier, meta_bugs=None, ui=_UI, **kw):
     with mock.patch.object(report_bug, "resolve_product_component",
                            return_value=("Core", "XPCOM")), \
             mock.patch.object(report_bug, "fetch_crash_reason",
@@ -903,7 +947,7 @@ def _preview(dossier, meta_bugs=None, ui=_UI):
             mock.patch.object(report_bug, "_component_triage_owner", return_value=None):
         return report_bug.build_bug_preview(ui, {"frames": [
             {"stackpos": 0, "function": "__psynch_cvwait", "filename": "", "line": 0,
-             "module": "libsystem_kernel.dylib"}]}, dossier, meta_bugs=meta_bugs)
+             "module": "libsystem_kernel.dylib"}]}, dossier, meta_bugs=meta_bugs, **kw)
 
 
 def _dossier(**over):
@@ -983,6 +1027,11 @@ class TestTheBucketBug(unittest.TestCase):
                       "#510`", p["comment"])
         self.assertNotIn("please add it to the tracker", p["comment"])
         self.assertNotIn("Crash in [@", p["title"])
+        self.assertNotIn("Other causes under the tracker", p["comment"])
+
+    def test_the_bucket_preview_names_related_causes_in_the_opener(self):
+        p = _preview(_dossier(), meta_bugs=[_META], bucket_related=_RELATED_INGEST)
+        self.assertIn(_RELATED_INGEST_TEXT, p["comment"].split("\n\n", 1)[0])
 
     def test_the_bug_says_who_last_changed_the_awaited_work(self):
         d = _dossier(candidate={"node": "9583cc38e7cb", "bug": 1952588,
@@ -1056,18 +1105,6 @@ class TestTheFilerRecordsTheBucket(_Base):
         self.assertEqual(self.created[0]["blocks"], ["clouseau", 1866944])
         self.assertEqual([c for _, c in self.puts if "blocks" in c], [])
 
-    def test_bucket_helpers(self):
-        self.assertEqual(bugzilla_apply._bucket_of(
-            {"corroborations": {"hang_awaited_work": {"bucket": "a | b"}}}), "a | b")
-        self.assertEqual(bugzilla_apply._bucket_of({}), "")
-        self.assertTrue(bugzilla_apply._different_bucket({"bucket": "a"}, "b"))
-        self.assertFalse(bugzilla_apply._different_bucket({"bucket": "a"}, "a"))
-        self.assertFalse(bugzilla_apply._different_bucket({"bucket": ""}, "b"))
-        self.assertFalse(bugzilla_apply._different_bucket({}, ""))
-        # A title is not an identity: two titles never make two buckets.
-        self.assertFalse(bugzilla_apply._different_bucket(
-            {"bucket": "", "bucket_title": "one cause, said one way"}, ""))
-
     def test_a_bucket_with_no_key_is_one_bug_per_signature(self):
         # A non-hang bucket-holder signature: our earlier bucket bug carries a title and no
         # key. A later run titles the same cause differently; that is not a second bucket.
@@ -1106,11 +1143,14 @@ class TestTheSpikeFilerBucketMode(_FilerBase):
     def test_a_hang_takes_its_title_from_the_awaited_thread(self):
         self.brief["raw_crash"] = _hang([_IDLE_POOL, _SUGGEST])
         self.brief["is_hang"] = True
-        with self._held():
+        check = {"bug": None, "related": _RELATED_INGEST}
+        with self._held(), mock.patch.object(se, "_bucket_match", return_value=(None, check)):
             res = se.file_spike_bug(_esc(), self.brief, self.findings, grounded=True)
         self.assertEqual(res["mode"], "spike_new_bug")
         self.assertEqual(self.created[0]["summary"], _SUGGEST_TITLE)
         self.assertEqual(res["bucket"], _KEY)
+        self.assertEqual(res["same_defect_check"], check)
+        self.assertIn(_RELATED_INGEST_TEXT, self.created[0]["description"])
         self.assertIn("The thread the main thread is waiting for -- thread 2 `BgIOThreadPool "
                       "#510`", self.created[0]["description"])
 
