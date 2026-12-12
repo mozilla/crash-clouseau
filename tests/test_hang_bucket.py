@@ -347,6 +347,42 @@ class TestAwaitedWork(unittest.TestCase):
         # but sits in the middle, where a key must not look.
         self.assertIn("aswhook.dll", [f["module"] for f in hang.work_frames(_AUDIO["frames"])])
 
+    def test_work_ends_at_the_outermost_run_loop(self):
+        frames = [
+            _f("Spooler::SendRequest()", "rpcrt4.dll"),
+            _f("NS_ProcessNextEvent(nsIThread*, bool)"),
+            _f("mozilla::SpawnPrintBackgroundTask<Printer>::<lambda_1>::operator()()"),
+            _f("nsThreadPool::Run()"),
+            _f("<unknown in ucrtbase.dll>", "ucrtbase.dll"),
+            _f("RtlUserThreadStart", "ntdll.dll"),
+        ]
+        summary = hang.awaited_summary(_hang([{"thread_name": "BgIOThreadPool #39",
+                                              "frames": frames}]))
+        self.assertEqual(summary["bucket"], "mozilla::SpawnPrintBackgroundTask | "
+                                            "Spooler::SendRequest")
+        self.assertEqual(summary["title"], "mozilla::SpawnPrintBackgroundTask<T> blocks "
+                                           "BgIOThreadPool shutdown inside Spooler::SendRequest")
+        self.assertTrue(hang.is_idle(frames[3:]))
+
+    def test_unknown_functions_use_the_module_label(self):
+        frames = [_f("<unknown in ntdll.dll>", "ntdll.dll"),
+                  _f("<unknown in rpcrt4.dll>", "rpcrt4.dll")]
+        self.assertEqual(hang.work_and_call(frames), ("rpcrt4.dll", "rpcrt4.dll"))
+
+    def test_lambda_spellings_share_the_enclosing_function(self):
+        enclosing = "nsWindow::Update<Mode>"
+        self.assertEqual(hang.clean_symbol(enclosing + "::<lambda_1>::operator()::"
+                                           "<lambda_2>::operator()()"), "nsWindow::Update<T>")
+        self.assertEqual(hang.clean_symbol(enclosing + "(Mode)::$_0::operator()()"),
+                         "nsWindow::Update<T>")
+
+    def test_adjustor_thunks_use_the_target_method(self):
+        method = "nsAStreamCopier::Run()"
+        wrapped = "{virtual override thunk({offset(-16)}, " + method + ")}"
+        self.assertEqual(hang.clean_symbol(wrapped), "nsAStreamCopier::Run")
+        self.assertEqual(hang.clean_symbol("non-virtual thunk to " + method),
+                         "nsAStreamCopier::Run")
+
     def test_a_rust_impl_block_is_the_types_path(self):
         # Linux symbolises a Rust method through its impl block; macOS and Windows do not. The
         # same cohort must clean, key and wait-match the same way on all three (6b31256d).

@@ -149,14 +149,15 @@ _COM_MODAL_RE = re.compile(
 # The frames that decide a POOL WORKER is one: what an idle worker waits in.
 _POOL_RUN_RE = re.compile(r"^(?:nsThreadPool::Run|mozilla::ThreadFuncPoolThread)$")
 
-# In bug 2073276's NSPR revision, ``pruthr.c:435`` is the call to ``_PR_NotifyJoinWaiters`` after
-# ``startFunc`` returned. Restrict the inference to that source location; `_pt_root` does not
-# have the same behavior.
+# Run loops separate worker tasks from thread startup and rule out a completed run loop.
 _RUN_LOOP_RE = re.compile(
     r"^(?:nsThread::ThreadFunc|nsThreadPool::Run|mozilla::ThreadFuncPoolThread|"
     r"NS_ProcessNextEvent|nsThread::ProcessNextEvent|MessageLoop::Run\w*|"
     r"mozilla::ipc::MessagePumpForNonMainThreads::Run|base::MessagePump\w*::Run|"
     r"base::Thread::ThreadMain)$")
+
+# In bug 2073276's NSPR revision, this location is the call to _PR_NotifyJoinWaiters after
+# startFunc returned.
 _WINDOWS_THREAD_EXIT_RE = re.compile(r"^_PR_NativeRunThread$")
 _WINDOWS_JOIN_WAIT_PATH = "nsprpub/pr/src/threads/combined/pruthr.c"
 _WINDOWS_JOIN_WAIT_LINE = 435
@@ -283,9 +284,18 @@ def _function(frame):
     return str((frame or {}).get("function") or "").strip()
 
 
+_UNKNOWN_RE = re.compile(r"<unknown in [^<>]+>")
+
+
+def _symbol(frame):
+    """Treat Socorro's unsymbolised-frame placeholder as a missing function."""
+    fn = _function(frame)
+    return "" if _UNKNOWN_RE.fullmatch(fn) else fn
+
+
 def _label(frame):
     """What a frame is called in a key or a title: its function, else its module."""
-    return _function(frame) or str((frame or {}).get("module") or "").strip()
+    return _symbol(frame) or str((frame or {}).get("module") or "").strip()
 
 
 def _matches(regex, frame):
@@ -305,7 +315,7 @@ def is_plumbing(frame):
 
 def is_transparent(frame):
     """Whether work extraction skips this syscall stub or unsymbolised OS frame."""
-    fn = _function(frame)
+    fn = _symbol(frame)
     if fn:
         return bool(_STUB_RE.match(fn))
     return bool(_OS_MODULE_RE.match(str((frame or {}).get("module") or "").strip()))
@@ -315,7 +325,7 @@ def to_root(frames):
     """Keep dict frames through the first recognized thread-entry symbol, inclusive."""
     frames = [f for f in (frames or []) if isinstance(f, dict)]
     for i, f in enumerate(frames):
-        if _ROOT_RE.match(clean_symbol(_function(f))):
+        if _matches(_ROOT_RE, f):
             return frames[:i + 1]
     return frames
 
@@ -352,7 +362,7 @@ def main_work(frames):
     A top wait is rejected unless a COM modal-loop symbol occurs in the first eight frames.
     ``machinery`` prefers a shutdown subject over the first control-flow frame."""
     frames = [f for f in to_root(frames) if not _STUB_RE.match(_function(f))]
-    if not frames or not _function(frames[0]):
+    if not frames or not _symbol(frames[0]):
         return None
     if is_wait(frames[0]) and not any(_matches(_COM_MODAL_RE, f) for f in frames[:8]):
         return None
@@ -543,10 +553,19 @@ def clean_symbol(function):
     otherwise the same cohort reads ``<T>::send_sync`` on one platform and
     ``viaduct::client::Client::send_sync`` on the others (6b31256d vs 37d5021a, 2026-09-18).
 
+    Name lambdas by their enclosing function and adjustor thunks by the method they enter.
+
     Preserve ``(anonymous namespace)`` while removing argument lists."""
-    text = _rust_impl_path(str(function or "").strip()).replace(_ANON, "\0")
+    text = str(function or "").strip()
+    thunk = _THUNK_RE.match(text)
+    if thunk:
+        text = (thunk[1] or thunk[2]).strip()
+    text = _rust_impl_path(text).replace(_ANON, "\0")
     out, depth = [], 0
-    for ch in text:
+    for i, ch in enumerate(text):
+        # On Linux and macOS the enclosing function's argument list already ends the label.
+        if depth == 0 and ch == ":" and text.startswith("::<lambda_", i):
+            break
         if ch == "<":
             if depth == 0:
                 out.append("<T>")
@@ -562,11 +581,21 @@ def clean_symbol(function):
 
 _ANON = "(anonymous namespace)"
 
+# Linux spells an adjustor thunk around the method it enters, e.g. ``{virtual override thunk(
+# {offset(-16)}, nsAStreamCopier::Run())}`` or ``non-virtual thunk to nsAStreamCopier::Run()``.
+_THUNK_RE = re.compile(r"^(?:\{(?:virtual override|non-virtual) thunk\(\{[^{}]*\},\s*(.+)\)\}"
+                       r"|(?:virtual|non-virtual) thunk to (.+))$")
+
 
 def work_frames(frames):
-    """Return frames with work labels, in stack order, through the recognized thread entry.
-    Skip wait, machinery and transparent frames; retain other module-only frames."""
-    return [f for f in to_root(frames)
+    """Return work above the outermost run loop, in stack order.
+
+    Fall back to the thread-entry boundary when no run loop is visible. Skip waits, machinery
+    and transparent OS frames."""
+    frames = to_root(frames)
+    boundary = next((i for i in reversed(range(len(frames))) if _matches(_RUN_LOOP_RE, frames[i])),
+                    len(frames))
+    return [f for f in frames[:boundary]
             if _label(f) and not (is_transparent(f) or is_wait(f) or is_plumbing(f))]
 
 
