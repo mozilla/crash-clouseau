@@ -250,6 +250,7 @@ class TestTheSeedFact(unittest.TestCase):
     def test_the_family_split(self):
         got, calls = self._facts()
         self.assertEqual(got, EXPECTED)
+        self.assertEqual(sigfamily.top_address_bound(got), (19, 37))
         self.assertEqual(calls, [(SIG, "0x000000000000002a", [SIB], "Fenix", "arm64")],
                          "the pushed-down name is not asked")
 
@@ -268,17 +269,43 @@ class TestTheSeedFact(unittest.TestCase):
         lines = triage._fault_address_lines({"fault_address_population": got})
         self.assertIn("This report faults at 0x180, which crash-stats records as 0x0.", lines[1])
 
-    def test_a_capped_facet_still_counts_this_report(self):
-        answer = {"facets": {"signature": [{"term": SIG, "count": 125, "facets": {
-            "address": _terms([("0x00007f0000001000", 1), ("0x00007f0000002000", 1)])}}]}}
+    def _capped(self, reports=125, top=1, others=1):
+        terms = [("0x00000000ffffffff", top)]
+        terms.extend((f"0x{i:016x}", others) for i in range(0x10000, 0x10000 + 99))
+        answer = {"facets": {"signature": [{"term": SIG, "count": reports, "facets": {
+            "address": _terms(terms)}}]}}
         got, _calls = self._facts(family={}, run=FakeRun(answer, at=_counts(SIG, 1),
                                                          near=_counts(SIG, 1)))
+        return got
+
+    def test_a_capped_facet_still_counts_this_report(self):
+        got = self._capped()
         self.assertEqual(got["signature"], {"reports": 125, "at_address": 1, "near_null": 0,
-                                            "elsewhere": 124, "distinct": 2, "complete": False})
+                                            "elsewhere": 124, "distinct": 100, "complete": False,
+                                            "unlisted": 25})
+        self.assertEqual(sigfamily.top_address_bound(got), (26, 125))
         lines = triage._fault_address_lines({"fault_address_population": got})
         self.assertEqual(lines[2], "  this signature: 125 reports: 1 at 0x2a, 124 elsewhere; "
-                                   "at least 2 distinct addresses")
+                                   "at least 100 distinct addresses")
         self.assertTrue(lines[3].startswith("  most frequent (counts are lower bounds): "))
+
+    def test_a_cut_spelling_can_increase_the_top_count(self):
+        # One of two omitted terms could be 0xffffffff, another spelling of the top address.
+        got = self._capped(reports=200, top=99)
+        self.assertEqual(sigfamily.top_address_bound(got), (101, 200))
+
+    def test_addresses_cut_only_for_display_are_still_counted(self):
+        got = self._capped(reports=250, top=2, others=2)
+        self.assertEqual(sigfamily.top_address_bound(got), (52, 250))
+
+    def test_older_dossiers_bound_the_top_by_the_distinct_count(self):
+        got = self._capped()
+        del got["signature"]["unlisted"]
+        self.assertEqual(sigfamily.top_address_bound(got), (26, 125))
+
+    def test_incomplete_family_counts_cannot_use_the_signature_bound(self):
+        family = {"reports": 150, "names": 1, "complete": False, "distinct": 100}
+        self.assertIsNone(sigfamily.top_address_bound(dict(EXPECTED, family=family)))
 
     def test_without_another_name_there_is_no_family(self):
         answer = {"facets": {"signature": [ANSWER["facets"]["signature"][1]]}}

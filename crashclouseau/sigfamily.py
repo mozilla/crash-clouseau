@@ -1101,6 +1101,29 @@ def address_counts(rows, address):
             "complete": complete}, merged
 
 
+def top_address_bound(facts):
+    """Return (maximum possible count at one address, reports) for a stored population."""
+    if not facts or not facts.get("addresses"):
+        return None
+    family = facts.get("family")
+    counts = family or facts.get("signature") or {}
+    reports = counts.get("reports")
+    if not reports:
+        return None
+    top = facts["addresses"][0][1]
+    if counts.get("complete") is not False:
+        return top, reports
+    if family:
+        # Only the combined list survives, without each signature's omissions.
+        return None
+
+    # Socorro may omit another spelling of the top address. Older dossiers only
+    # guarantee one report for each other distinct address.
+    if "unlisted" in counts:
+        return top + counts["unlisted"], reports
+    return reports - (counts.get("distinct") or 1) + 1, reports
+
+
 def handoff_for_spike(signature, proto, product, channel, buildid, until=None):
     """The predecessor this SPIKE is the re-bucketing of, or ``None``: S first appears on the
     channel on the spiking build's own day and a handoff predecessor lost what S gained. The

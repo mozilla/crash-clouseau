@@ -366,9 +366,9 @@ class TestCrashstackPanel(unittest.TestCase):
         self.assertIn('<p class="filing-status declined"><strong>The confirming pass '
                       "disagreed.</strong> First pass (medium effort): actionable at 50%, origin "
                       "<code>0cb7d640b527</code>. Confirming pass (high effort, shown on this "
-                      "page): actionable at 70%, origin <code>culpritnode1</code>. The "
-                      "installation floor is waived only when both passes are actionable with "
-                      "the same origin.</p>", html)
+                      "page): actionable at 70%, origin <code>culpritnode1</code>. To waive "
+                      "the installation floor through confirmation, both passes must be actionable "
+                      "and agree on the origin or failing line.</p>", html)
 
     def test_an_agreeing_or_absent_confirming_pass(self):
         ev = _evidence(verdict="actionable", confidence=70)
@@ -378,7 +378,7 @@ class TestCrashstackPanel(unittest.TestCase):
                                              "confidence": 70, "candidate": "culpritnode1"}}
         html = self._get(ev).get_data(as_text=True)
         self.assertIn("The confirming pass agreed. First pass (medium effort)", html)
-        self.assertNotIn("is waived only when", html)
+        self.assertNotIn("To waive the installation floor", html)
         del ev["confirmation"]
         self.assertNotIn("confirming pass", self._get(ev).get_data(as_text=True))
 
@@ -404,7 +404,7 @@ class TestCrashstackPanel(unittest.TestCase):
         self.assertIn('<div class="evidence-panel">', html)
         self.assertEqual(html.count("The confirming pass disagreed."), 1)
         self.assertIn("Confirming pass (high effort, shown on this page): abstain", html)
-        self.assertNotIn("is waived only when", html)
+        self.assertNotIn("To waive the installation floor", html)
 
     def test_a_filed_bug_is_shown_as_filed_and_not_listed_twice(self):
         ev = _evidence()

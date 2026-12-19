@@ -174,8 +174,7 @@ REGISTRY = {
     "actionable_origin_disputed": (
         "evidence", ("report_bug.py",),
         "`{node, bug}` of the first pass when actionable passes cite nearby lines but different "
-        "origins. The floor is waived; prefer the triage owner and omit author needinfo if "
-        "unavailable."),
+        "origins. Prefer the triage owner and omit author needinfo if unavailable."),
     "actionable_origin_age": (
         "evidence", ("bugzilla_apply.py", "report_bug.py", "templates/crashstack.html"),
         "Candidate timing: `{landed, days_before_build, predates_signature, older_sibling?}` "
@@ -599,9 +598,9 @@ REGISTRY = {
         "Access-fault and poison counts for the signature and its frame variants or spellings, "
         "retained for calibration. The sensitivity check reads the seed's copy."),
     "fault_address_population": (
-        "diagnostic", (),
-        "Fault-address counts shown in the brief, retained for comparison with "
-        "`fault_address_offset_match`. No gate reads them."),
+        "evidence", ("bugzilla_apply.py",),
+        "Fault-address counts shown in the brief. The filer refuses the agreement floor waiver "
+        "when they are scattered on an old, unexplained state (bug 2107930)."),
     "stale_signature_family_clock": (
         "evidence", ("report_bug.py",),
         "The age gate measured the candidate's lateness from the PREDECESSOR's first build, not "

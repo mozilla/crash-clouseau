@@ -3873,11 +3873,17 @@ def _fault_address_population(info, uuid_info, raw_crash, family_facts):
         if not got:
             return None
         rows = got["rows"]
-        own, _ = sigfamily.address_counts([rows[signature]] if signature in rows else [], address)
-        others = [n for n in names if n in rows]
-        family, merged = sigfamily.address_counts(
-            [rows[s] for s in [signature, *others] if s in rows], address)
-        if family["reports"] <= 1:
+        own_rows = [rows[signature]] if signature in rows else []
+        own, merged = sigfamily.address_counts(own_rows, address)
+        others = [rows[n] for n in names if n in rows]
+        family = None
+        if others:
+            family, merged = sigfamily.address_counts(own_rows + others, address)
+            family["names"] = len(others)
+        elif not own["complete"]:
+            # Record what Socorro omitted before trimming the list for display.
+            own["unlisted"] = own["reports"] - sum(merged.values())
+        if (family or own)["reports"] <= 1:
             return None
         listed = sorted(merged.items(), key=lambda kv: (-kv[1], kv[0]))[:_MAX_LISTED_ADDRESSES]
         return {
@@ -3886,7 +3892,7 @@ def _fault_address_population(info, uuid_info, raw_crash, family_facts):
             "product": product, "cpu_arch": arch,
             "since": got["since"], "days": config.get_agent_signature_family()["days"],
             "signature": own,
-            "family": dict(family, names=len(others)) if others else None,
+            "family": family,
             "addresses": [[hex(a), n] for a, n in listed],
         }
     except Exception as exc:  # pragma: no cover - defensive; never break a seed

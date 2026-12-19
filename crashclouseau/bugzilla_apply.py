@@ -3294,6 +3294,34 @@ def _unreachable_state_decline(uuid, uuid_info, dossier, cfg):
     return {"filed": False, "skipped": skipped}
 
 
+def _unexplained_wild_pointer(dossier, cfg):
+    """Explain why agreement on a failing read is insufficient to waive the floor."""
+    from crashclouseau import sigfamily
+
+    min_days = cfg.get("unexplained_origin_min_days")
+    min_reports = cfg.get("scattered_address_min_reports")
+    max_share = cfg.get("scattered_address_max_share")
+    if not min_days or not min_reports or not max_share:
+        return None
+    dossier = dossier or {}
+    if (dossier.get("verdict") or {}).get("state_origin") == "reachable":
+        return None
+    corro = dossier.get("corroborations") or {}
+    age = (corro.get("actionable_origin_age") or {}).get("days_before_build")
+    if age is None or float(age) <= float(min_days):
+        return None
+
+    bound = sigfamily.top_address_bound(corro.get("fault_address_population"))
+    if not bound:
+        return None
+    top, reports = bound
+    if reports < min_reports or top / reports >= max_share:
+        return None
+    return ("The analyses agree on the failing code but cannot explain the state. "
+            f"The code landed {float(age):.0f} days before the build. "
+            f"At most {top} of {reports} reports share a fault address.")
+
+
 def _actionable_floor_decline(uuid, uuid_info, dossier, product, channel, cfg, floor_waiver):
     """Return a population decline, or ``None`` if the floor is met or waived."""
     from crashclouseau import report_bug
@@ -3315,42 +3343,45 @@ def _actionable_floor_decline(uuid, uuid_info, dossier, product, channel, cfg, f
                     "before the build and no available first-seen build predates it",
                     uuid, below, fresh)
         return None
-    if floor_waiver in ("agreed", "same_line"):
-        logger.info("autofile: %s -- %s, waived: the confirming pass reached the same "
-                    "actionable verdict and %s", uuid, below,
-                    "origin" if floor_waiver == "agreed" else "failing line")
-        return None
     if floor_waiver == "pending" and _DRY_RUN.get():
-        logger.info("autofile: %s -- %s, waived if the confirming pass agrees", uuid, below)
+        logger.info("autofile: %s -- %s, deferred until confirmation", uuid, below)
         return None
-    unconfirmed = ("; the confirming pass did not reach the same actionable verdict on the "
-                   "same origin or failing line" if floor_waiver == "disagreed" else "")
+    waiver_note = ""
+    if floor_waiver in ("agreed", "same_line"):
+        reason = _unexplained_wild_pointer(dossier, cfg)
+        if reason is None:
+            logger.info("autofile: %s -- %s, waived: the confirming pass reached the same "
+                        "actionable verdict and %s", uuid, below,
+                        "origin" if floor_waiver == "agreed" else "failing line")
+            return None
+        waiver_note = ". " + reason
+    elif floor_waiver == "disagreed":
+        waiver_note = ("; the confirming pass did not reach the same actionable verdict on the "
+                       "same origin or failing line")
     # Recent counts can qualify on any channel of this product.
     days = cfg.get("population_days")
-    if not days:
-        return {"filed": False, "skipped": below + unconfirmed}
-    recent = report_bug.fetch_recent_channel_stats(uuid_info, days)
+    recent = report_bug.fetch_recent_channel_stats(uuid_info, days) if days else None
     if recent is None:
-        return {"filed": False, "skipped": "{}; the last {} days of reports could "
-                                           "not be read{}".format(below, days, unconfirmed)}
+        if days:
+            below += f"; the last {days} days of reports could not be read"
+        return {"filed": False, "skipped": below + waiver_note}
+
     over = report_bug.channels_over_floor(recent, product)
-    if not over:
-        # A channel-wide rise can qualify below the installation floors.
-        onsets, rising = report_bug.recent_onsets(uuid_info, recent, cfg.get("onset"))
-        if rising:
-            logger.info("autofile: %s -- %s, passed on a sudden rise on %s (%s)", uuid, below,
-                        ", ".join(rising), ", ".join(
-                            "{} {} reports from {} installs, busiest earlier day {}".format(
-                                ch, onsets[ch]["reports"], onsets[ch]["installs"],
-                                onsets[ch]["busiest_day"]) for ch in rising))
-            return None
-        return {"filed": False, "skipped": "{}, and no channel reached its floor in "
-                                           "the last {} days{}".format(below, days,
-                                                                       unconfirmed)}
-    logger.info("autofile: %s -- %s, passed on %s over the last %s days (%s)",
-                uuid, below, ", ".join(over), days,
-                ", ".join("{} {}".format(ch, recent[ch]["installs"]) for ch in over))
-    return None
+    if over:
+        logger.info("autofile: %s -- %s, passed on %s over the last %s days (%s)",
+                    uuid, below, ", ".join(over), days,
+                    ", ".join(f"{ch} {recent[ch]['installs']}" for ch in over))
+        return None
+
+    onsets, rising = report_bug.recent_onsets(uuid_info, recent, cfg.get("onset"))
+    if rising:
+        logger.info("autofile: %s -- %s, passed on a sudden rise on %s (%s)", uuid, below,
+                    ", ".join(rising), ", ".join(
+                        f"{ch} {onsets[ch]['reports']} reports from {onsets[ch]['installs']} "
+                        f"installs, busiest earlier day {onsets[ch]['busiest_day']}" for ch in rising))
+        return None
+    below += f", and no channel reached its floor in the last {days} days"
+    return {"filed": False, "skipped": below + waiver_note}
 
 
 def passes_local_filing_gates(uuid, uuid_info, dossier, verdict, confidence):
@@ -3476,7 +3507,9 @@ def autofile_bug(uuid, uuid_info, stack, dossier, verdict, confidence, dry_run=F
     the analysis. Errors outside the write handlers can propagate to the caller.
 
     ``floor_waiver="agreed"`` or ``"same_line"`` bypasses the actionable installation floor
-    when population is known. ``"pending"`` does so only during a dry run.
+    when population is known, unless ``_unexplained_wild_pointer`` finds an unexplained state
+    on old code with scattered fault addresses.
+    ``"pending"`` defers the check only during a dry run.
 
     ``lock_wait`` overrides the default lock acquisition wait.
 

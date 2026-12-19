@@ -157,12 +157,12 @@ class _Base(unittest.TestCase):
         pv.start()
         self.addCleanup(pv.stop)
 
-    def _file(self, verdict="lead", confidence=70, dossier=None, **cfg_over):
+    def _file(self, verdict="lead", confidence=70, dossier=None, *, floor_waiver=None, **cfg_over):
         if cfg_over:
             bugzilla_apply.config.get_agent_autofile.return_value = _cfg(**cfg_over)
         return bugzilla_apply.autofile_bug("u-1", _INFO, {},
                                            dossier or {"candidate": {"node": "n"}},
-                                           verdict, confidence)
+                                           verdict, confidence, floor_waiver=floor_waiver)
 
 
 class TestGates(_Base):

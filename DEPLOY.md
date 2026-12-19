@@ -525,10 +525,28 @@ entries. The behavior is covered in `tests/test_actionable_verdict.py`.
 ## Confirmed actionable floor waiver (2026-10-08)
 
 An eligible `actionable` crash gets `floor_waiver="pending"` in the filing dry run so it
-can reach confirmation below `spike.real_installs`. A kept confirmation records `agreed`
-or `disagreed` in `publish_confirmation.floor_waiver`. Agreement requires both settled
-passes to be `actionable` with matching origin nodes (first 12 characters, ignoring case);
-only `agreed` grants this waiver during filing.
+can reach confirmation below `spike.real_installs`. A kept confirmation records the comparison
+in `publish_confirmation.floor_waiver`. Two `actionable` passes can agree on the origin node
+(`agreed`, first 12 characters ignoring case) or cite nearby lines in the same file
+(`same_line`). All other outcomes record `disagreed`.
+
+Agreement alone cannot waive the floor when all three conditions hold (bug 2107930).
+
+- The final verdict does not establish how the failing state arose (`state_origin` differs
+  from `reachable`).
+- The failing code is older than `unexplained_origin_min_days` (365 days).
+- Across at least `scattered_address_min_reports` (5) reports, the most common fault address
+  accounts for less than `scattered_address_max_share` (50%).
+
+Setting any threshold to `0` or `null` disables the rule. Missing data or incomplete counts
+across related signatures preserve the waiver. For a single signature, the most common
+address must stay below the threshold even if every omitted report belongs to it.
+
+Replay 2026-12-19 on the 28 unreachable new bugs since 2026-11-13: all three positives were
+filed only by agreement and stay filed, by recent origin (2101870 at 29 d, 2107093 at 14.5 d)
+or one dominant address (2096331, 10/10 at `0x8`). Refusing the waiver for every unreachable
+state would have lost all three. Blocked: 2107930, 2095356 (INCOMPLETE), 2099562 (silent),
+2101692, 2106912 (called fake) and 2107065 (DUPLICATE).
 
 Hangs, OOMs and stack overflows are excluded from this waiver, including Java
 `OutOfMemoryError` and `StackOverflowError` in the signature's exception class or exception

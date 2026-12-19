@@ -382,8 +382,6 @@ class TestWriteOnlyFlagsAreADecision(unittest.TestCase):
         "signature_sibling_reports",
         # Retain reader output as diagnostic data.
         "bug_comment_facts",
-        # Retain the brief's fault-address counts as diagnostics.
-        "fault_address_population",
         "oom_gate_waived",
         "os_cohort",
         "poison_population",

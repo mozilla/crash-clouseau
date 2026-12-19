@@ -182,14 +182,20 @@ instead of a list. Each claim keeps its strength, neither stronger nor weaker: a
 a sentence becomes several steps, and if any step is hedged, so is the opening sentence. State
 each fact once. No headings, bold or capitals for emphasis. This sets the layout, not the facts.
 
-In a reported verdict, also fill when you can ground them: `fixes`, up to three changes a fix
-could make, as hedged as the mechanism, each keeping the contract callers rely on (a returned
-result, a synchronous outcome, the thread): a fix that breaks it, such as moving the work off the
-thread or behind a timeout, says what callers must change (an async variant); `confirm`, how to
-confirm the chain (a test, a reproducer or a log); `without_check`, when some official builds lack
-the failing check (the brief's "Builds with this check" line, a `MOZ_DIAGNOSTIC_CRASH` reported as
-`MOZ_CRASH(...)`, a Rust `debug_assert!`), one sentence, read from the code after the check, on
-what those builds do there. Code goes in a fenced block with its language tag (```cpp, ```js,
+In a reported verdict, fill these fields only when supported by evidence.
+- `fixes`: up to three concrete code changes, as hedged as the mechanism. Explain how
+  each would prevent the failure and preserve the caller's contract (result, synchrony,
+  thread) or what callers must change (e.g. use an async variant). Leave empty if all you
+  can suggest is an audit or a diagnostic.
+- `confirm`: a test, reproducer or log that would verify the chain. For a diagnostic, name
+  the competing explanations and what observation would distinguish them (record the
+  rejected value, or which half of the check failed). Omit assertions
+  that merely move the crash earlier.
+- `without_check`: when some official builds lack the failing check (the brief's
+  "Builds with this check" line, a `MOZ_DIAGNOSTIC_CRASH` reported as `MOZ_CRASH(...)`, a Rust `debug_assert!`),
+  read the code after the check and say in one sentence what those builds do there.
+
+Code goes in a fenced block with its language tag (```cpp, ```js,
 ```rust, ```html).
 
 In a reported verdict, also name `product` and `component`: an existing Bugzilla pair, spelled
@@ -285,9 +291,8 @@ good ones. So make TWO decisions, in order:
    remove each step a note rejects and recheck what remains. If no path in correct code breaks
    the guarantee, the mechanism says so: the failing check, what guarantees it, and what
    remains (memory corruption, a write outside the lock, bad input from another process), not
-   the least unlikely writer. `confirm` then proposes no test that needs the unreachable path;
-   a diagnostic that tells the remaining causes apart (record the rejected value, or which half
-   of the check failed) is welcome. Decision and confidence do not change, and this is no
+   the least unlikely writer. `confirm` then proposes no test that needs the unreachable path.
+   Decision and confidence do not change, and this is no
    `hardware` abstain without the report's hardware facts. One fact read from source changes
    how the address reads: when the rejected value AS STORED is one bit from a value the code
    commonly stores in that slot (its encoding cited; a tag bit cleared on an inline value,
@@ -297,14 +302,15 @@ good ones. So make TWO decisions, in order:
    `hardware` only when the report's or the signature's hardware facts corroborate it: a zero
    matches freed-and-reused or zeroed memory just as well. The stackwalker tests the fault
    address and registers, never the stored word, so its score misses this. Set `state_origin`:
-   `reachable` when a path in the code as written produces the state; `unreachable_suspect`
-   when none does but the reports or a cited site single out one other source (a fault-address
-   pattern, a site that frees or writes the object, another process's data); else
-   `unreachable_unknown`.
-   Write `mechanism.statement`
-   as the
-   AFFIRMATIVE fact the bug will publish, whole and unedited — what fails, where, under which
-   condition and what the owner should look at first. `consistency.statement` remains cited
+   `reachable` when you can trace how the code as written produces the failing state.
+   Otherwise use `unreachable_suspect` only if a cited site or report evidence singles out
+   a specific source (e.g. a free of this object, a distinctive poison pattern, or data
+   from another library or process that breaks its contract).
+   Use `unreachable_unknown` for the rest, including a wild pointer where use-after-free
+   is just one possible explanation.
+   Write `mechanism.statement` as the AFFIRMATIVE fact the bug will publish, whole and unedited —
+   what fails, where, under which condition and, if supported, where the owner should look
+   first. `consistency.statement` remains cited
    analysis in the dossier for audit and is never copied into an `actionable` bug; age and
    volume are rendered there from deterministic data. Never write what the crash is not (not a
    regression, not a spike, not new), and do not argue that nothing in the window explains it —

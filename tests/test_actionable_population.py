@@ -16,10 +16,12 @@ from unittest import mock  # noqa: E402
 
 from crashclouseau import bugzilla_apply, report_bug  # noqa: E402
 from tests import test_actionable_verdict as tav  # noqa: E402
-from tests.test_autofile import _INFO, _Base, _bug, _cfg  # noqa: E402
+from tests.test_autofile import _INFO, _Base, _bug  # noqa: E402
 
 _RECENT = {"release": {"count": 106, "installs": 100}, "beta": {"count": 1, "installs": 1},
            "nightly": {"count": 1, "installs": 1}}
+_UNEXPLAINED = {"unexplained_origin_min_days": 365, "scattered_address_max_share": 0.5,
+                "scattered_address_min_reports": 5}
 _OWNER = {"nick": "jimm", "name": "", "email": "owner@moz.example",
           "account": "owner@moz.example", "account_name": "Jim"}
 
@@ -236,23 +238,33 @@ class TestTheCrashReasonSplit(unittest.TestCase):
             self.assertEqual(report_bug.channels_over_floor(recent, "Firefox"), ["release"])
 
 
-class TestTheFloor(_Base):
-    """Actionable filings below the existing signature-count installation floor."""
+class _BelowFloor(_Base):
+    """One installation on the analyzed build. Each test supplies the wider population."""
+
+    recent = _RECENT
+    onset = None
 
     def setUp(self):
         super().setUp()
-        for p in (
-            mock.patch.object(report_bug, "fetch_signature_stats",
-                              return_value=(True, {"count": 1, "installs": 1})),
-            mock.patch.object(report_bug, "fetch_recent_channel_stats", return_value=_RECENT),
-        ):
-            p.start()
-            self.addCleanup(p.stop)
+        self.enterContext(mock.patch.object(report_bug, "fetch_signature_stats",
+                                            return_value=(True, {"count": 1, "installs": 1})))
+        self.enterContext(mock.patch.object(report_bug, "fetch_recent_channel_stats",
+                                            return_value=self.recent))
 
-    def _actionable(self, dossier=None, **over):
-        return self._file(verdict="actionable", confidence=70, dossier=dossier,
-                          **dict({"population_days": 30}, **over))
+    def _actionable(self, waiver=None, dossier=None, **overrides):
+        policy = dict(_UNEXPLAINED, population_days=30, onset=self.onset)
+        return self._file("actionable", dossier=dossier, floor_waiver=waiver, **(policy | overrides))
 
+    def _declined(self, res, note=""):
+        floor = bugzilla_apply.config.get_spike("real_installs", "Firefox", "nightly")
+        self.assertFalse(res["filed"], res)
+        self.assertEqual(self.created, [])
+        self.assertEqual(res["skipped"], "1 installation on this signature, below the actionable "
+                                         f"floor of {floor}, and no channel reached its floor in "
+                                         f"the last 30 days{note}")
+
+
+class TestTheFloor(_BelowFloor):
     def test_a_channel_over_its_floor_passes(self):
         res = self._actionable()
         self.assertTrue(res["filed"], res)
@@ -264,13 +276,7 @@ class TestTheFloor(_Base):
     def test_no_channel_over_its_floor_declines(self):
         report_bug.fetch_recent_channel_stats.return_value = {
             "nightly": {"count": 2, "installs": 2}, "release": {"count": 9, "installs": 9}}
-        res = self._actionable()
-        self.assertFalse(res["filed"])
-        floor = bugzilla_apply.config.get_spike("real_installs", "Firefox", "nightly")
-        self.assertEqual(res["skipped"], "1 installation on this signature, below the actionable "
-                                         "floor of {}, and no channel reached its floor in the "
-                                         "last 30 days".format(floor))
-        self.assertEqual(self.created, [])
+        self._declined(self._actionable())
 
     def test_unread_counts_decline(self):
         report_bug.fetch_recent_channel_stats.return_value = None
@@ -288,13 +294,6 @@ class TestTheFloor(_Base):
                     bugzilla_apply.config.get_spike("real_installs", "Firefox", "nightly"))))
         report_bug.fetch_recent_channel_stats.assert_not_called()
 
-    def test_a_fresh_origin_is_waived_first(self):
-        age = {"landed": "2026-09-12", "days_before_build": 6.5, "predates_signature": True}
-        res = self._actionable(dossier={"candidate": {"node": "n"},
-                                        "corroborations": {"actionable_origin_age": age}})
-        self.assertTrue(res["filed"], res)
-        report_bug.fetch_recent_channel_stats.assert_not_called()
-
     def test_passing_reaches_the_open_bug_gate(self):
         bugzilla_apply._open_bugs_for_signature.return_value = [_bug(5)]
         res = self._actionable(wake_stale="off")
@@ -303,61 +302,131 @@ class TestTheFloor(_Base):
                                          "where no bug is")
 
 
-class TestTheConfirmedWaiver(_Base):
-    """Confirmation waiver below the installation floor."""
+def _fault_dossier(origin="unreachable_unknown", *, age=500, reports=10, top=1):
+    return {
+        "candidate": {"node": "n"},
+        "verdict": {"state_origin": origin},
+        "corroborations": {
+            "actionable_origin_age": {"days_before_build": age, "predates_signature": True},
+            "fault_address_population": {"signature": {"reports": reports},
+                                         "addresses": [["0x8", top]]},
+        },
+    }
 
+
+class TestUnexplainedFaults(unittest.TestCase):
     def setUp(self):
-        super().setUp()
-        bugzilla_apply.config.get_agent_autofile.return_value = _cfg(population_days=30)
-        for p in (
-            mock.patch.object(report_bug, "fetch_signature_stats",
-                              return_value=(True, {"count": 4, "installs": 1})),
-            mock.patch.object(report_bug, "fetch_recent_channel_stats",
-                              return_value={"nightly": {"count": 4, "installs": 1}}),
-        ):
-            p.start()
-            self.addCleanup(p.stop)
+        self.cfg = bugzilla_apply.config.get_agent_autofile()
 
-    def _waiver(self, floor_waiver):
-        return bugzilla_apply.autofile_bug("u-1", _INFO, {}, {"candidate": {"node": "n"}},
-                                           "actionable", 70, floor_waiver=floor_waiver)
+    def _reason(self, **facts):
+        return bugzilla_apply._unexplained_wild_pointer(_fault_dossier(**facts), self.cfg)
+
+    def test_the_shipped_defaults(self):
+        self.assertEqual({k: self.cfg[k] for k in _UNEXPLAINED}, _UNEXPLAINED)
+
+    def test_a_missing_state_origin_is_not_reachable(self):
+        self.assertIsNotNone(self._reason(origin=None))
+
+    def test_a_reachable_state_keeps_the_waiver(self):
+        self.assertIsNone(self._reason(origin="reachable"))
+
+    def test_the_origin_must_be_older_than_the_limit(self):
+        self.assertIsNone(self._reason(age=365))
+        self.assertIsNotNone(self._reason(age=366))
+
+    def test_a_missing_origin_age_keeps_the_waiver(self):
+        self.assertIsNone(self._reason(age=None))
+
+    def test_a_missing_population_keeps_the_waiver(self):
+        dossier = _fault_dossier()
+        del dossier["corroborations"]["fault_address_population"]
+        self.assertIsNone(bugzilla_apply._unexplained_wild_pointer(dossier, self.cfg))
+
+    def test_scatter_requires_enough_reports(self):
+        self.assertIsNone(self._reason(reports=4))
+        self.assertIsNotNone(self._reason(reports=5))
+
+    def test_half_the_reports_at_one_address_keeps_the_waiver(self):
+        self.assertIsNone(self._reason(reports=10, top=5))
+        self.assertIsNotNone(self._reason(reports=10, top=4))
+
+    def _assert_disabled(self, key):
+        dossier = _fault_dossier()
+        self.assertIsNone(bugzilla_apply._unexplained_wild_pointer(dossier, self.cfg | {key: None}))
+        self.assertIsNone(bugzilla_apply._unexplained_wild_pointer(dossier, self.cfg | {key: 0}))
+
+    def test_disabled_age_limit(self):
+        self._assert_disabled("unexplained_origin_min_days")
+
+    def test_disabled_minimum_reports(self):
+        self._assert_disabled("scattered_address_min_reports")
+
+    def test_disabled_maximum_share(self):
+        self._assert_disabled("scattered_address_max_share")
+
+
+class TestTheConfirmedWaiver(_BelowFloor):
+    recent = {"nightly": {"count": 1, "installs": 1}}
 
     def test_agreement_files_below_the_floor(self):
-        res = self._waiver("agreed")
+        res = self._actionable("agreed")
         self.assertTrue(res["filed"], res)
         self.assertEqual(len(self.created), 1)
         report_bug.fetch_recent_channel_stats.assert_not_called()
 
     def test_the_same_failing_line_files_below_the_floor(self):
-        res = self._waiver("same_line")
+        res = self._actionable("same_line")
         self.assertTrue(res["filed"], res)
         self.assertEqual(len(self.created), 1)
 
-    def test_without_agreement_the_floor_holds(self):
-        floor = bugzilla_apply.config.get_spike("real_installs", "Firefox", "nightly")
-        below = ("1 installation on this signature, below the actionable floor of {}, and no "
-                 "channel reached its floor in the last 30 days".format(floor))
-        for waiver, skipped in (
-                (None, below),
-                ("pending", below),
-                ("disagreed", below + "; the confirming pass did not reach the same "
-                                      "actionable verdict on the same origin or failing line")):
-            with self.subTest(waiver=waiver):
-                res = self._waiver(waiver)
-                self.assertFalse(res["filed"])
-                self.assertEqual(res["skipped"], skipped)
+    def _assert_floor_applies(self, waiver, dossier):
+        res = self._actionable(waiver, dossier)
+        self.assertFalse(res["filed"], res)
+        self.assertIn("no channel reached its floor", res["skipped"])
         self.assertEqual(self.created, [])
+        return res["skipped"]
+
+    def test_agreement_on_old_code_does_not_explain_a_corrupt_parent(self):
+        # Bug 2107930: both passes traced the read to the same change from 2019.
+        dossier = _fault_dossier("unreachable_suspect", age=2599, reports=21)
+        reason = self._assert_floor_applies("agreed", dossier)
+        self.assertIn("At most 1 of 21 reports share a fault address", reason)
+
+    def test_same_line_agreement_also_requires_a_population(self):
+        self._assert_floor_applies("same_line", _fault_dossier())
+
+    def test_a_dominant_address_keeps_the_waiver(self):
+        res = self._actionable("agreed", _fault_dossier(reports=10, top=10))
+        self.assertTrue(res["filed"], res)
+        report_bug.fetch_recent_channel_stats.assert_not_called()
+
+    def test_unreachable_state_can_still_pass_on_another_channel(self):
+        report_bug.fetch_recent_channel_stats.return_value = _RECENT
+        res = self._actionable("agreed", _fault_dossier())
+        self.assertTrue(res["filed"], res)
+        report_bug.fetch_recent_channel_stats.assert_called_once_with(_INFO, 30)
+
+    def test_unreachable_state_keeps_the_fresh_origin_waiver(self):
+        res = self._actionable("disagreed", _fault_dossier(age=3))
+        self.assertTrue(res["filed"], res)
+        report_bug.fetch_recent_channel_stats.assert_not_called()
+
+    def test_a_pending_waiver_only_applies_in_a_dry_run(self):
+        self._declined(self._actionable("pending"))
+
+    def test_disagreement_explains_why_the_floor_applies(self):
+        self._declined(self._actionable("disagreed"),
+                       "; the confirming pass did not reach the same actionable verdict on the "
+                       "same origin or failing line")
 
     def test_a_disagreement_still_passes_on_another_channel(self):
         report_bug.fetch_recent_channel_stats.return_value = _RECENT
-        res = self._waiver("disagreed")
+        res = self._actionable("disagreed")
         self.assertTrue(res["filed"], res)
 
     def test_agreement_does_not_pass_the_open_bug_gate(self):
         bugzilla_apply._open_bugs_for_signature.return_value = [_bug(5)]
-        bugzilla_apply.config.get_agent_autofile.return_value = _cfg(population_days=30,
-                                                                     wake_stale="off")
-        res = self._waiver("agreed")
+        res = self._actionable("agreed", wake_stale="off")
         self.assertFalse(res["filed"])
         self.assertEqual(res["skipped"], "open bug 5 exists; an actionable crash is filed only "
                                          "where no bug is")
@@ -665,40 +734,27 @@ class TestTheRiseRule(unittest.TestCase):
         self.assertIsNone(report_bug.build_onset_sentence(onsets, [], "Firefox", _RULE))
 
 
-class TestTheSuddenRise(_Base):
-    _BELOW = {"nightly": {"count": 1, "installs": 1}, "release": {"count": 21, "installs": 19}}
+class TestTheSuddenRise(_BelowFloor):
+    onset = _RULE
+    recent = {"nightly": {"count": 1, "installs": 1}, "release": {"count": 21, "installs": 19}}
     _RISING = {"release": {"reports": 20, "installs": 18, "busiest_day": 1},
                "nightly": {"reports": 1, "installs": 1, "busiest_day": 0}}
 
     def setUp(self):
         super().setUp()
-        for p in (
-            mock.patch.object(report_bug, "fetch_signature_stats",
-                              return_value=(True, {"count": 1, "installs": 1})),
-            mock.patch.object(report_bug, "fetch_recent_channel_stats",
-                              return_value=self._BELOW),
-            mock.patch.object(report_bug, "fetch_channel_onsets", return_value=self._RISING),
-        ):
-            p.start()
-            self.addCleanup(p.stop)
-
-    def _actionable(self, **over):
-        return self._file(verdict="actionable", confidence=70,
-                          **dict({"population_days": 30, "onset": dict(_RULE)}, **over))
-
-    def _declined(self, res):
-        floor = bugzilla_apply.config.get_spike("real_installs", "Firefox", "nightly")
-        self.assertFalse(res["filed"])
-        self.assertEqual(res["skipped"], "1 installation on this signature, below the actionable "
-                                         "floor of {}, and no channel reached its floor in the "
-                                         "last 30 days".format(floor))
-        self.assertEqual(self.created, [])
+        self.enterContext(mock.patch.object(report_bug, "fetch_channel_onsets",
+                                            return_value=self._RISING))
 
     def test_a_rise_on_another_channel_files(self):
         res = self._actionable()
         self.assertTrue(res["filed"], res)
         self.assertEqual(len(self.created), 1)
         report_bug.fetch_channel_onsets.assert_called_with(mock.ANY, 24, 28)
+
+    def test_an_unexplained_state_can_still_pass_on_a_rise(self):
+        res = self._actionable("same_line", _fault_dossier())
+        self.assertTrue(res["filed"], res)
+        report_bug.fetch_channel_onsets.assert_called_once_with(_INFO, 24, 28)
 
     def test_a_steady_channel_declines(self):
         report_bug.fetch_channel_onsets.return_value = {

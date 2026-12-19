@@ -217,7 +217,9 @@ _MEASURED = {
     # +482 characters on 2026-12-07 (also beta/java): the verdict names its Bugzilla product
     # and component (bug 2102417 filed in Firefox for Android :: General, where 0 of our 13
     # bugs got fixed, while the analysis had named the autoplay-on-Wi-Fi feature).
-    "system.md": (30319, 400),
+    # +279 characters on 2026-12-19 (also beta/java): require evidence for a suspected
+    # source, concrete fixes and diagnostics that distinguish causes (bug 2107930).
+    "system.md": (30598, 400),
     "crash facts, plain deref": (219, 60),
     "user prompt, plain deref": (1097, 120),
     # 2026-09-23: add up to six census rows on watchdog crashes.
@@ -235,7 +237,7 @@ _MEASURED = {
     # BETA. system.md is +540 over nightly's, all of it the revision-drift rewrite: the beta
     # branch and trunk have diverged, so "a small line delta is expected drift" needed the
     # sentence saying which tree the tools read and that trunk code is not what shipped.
-    "system.md, beta": (30859, 400),
+    "system.md, beta": (31138, 400),
     # +0 crash-facts bytes and -3 user-prompt bytes for the channel alone ("beta" is shorter
     # than "nightly"): the channel is a switch, not a paragraph. This row exists to keep it that
     # way -- if it grows, a beta-only sentence has been added to the per-crash surface.
@@ -254,7 +256,7 @@ _MEASURED = {
     # user prompt is the R8 block (`_java_lines`, three sentences shared with the second
     # opinion), the Java facts (exception chain + device, +106 bytes over the plain deref) and the
     # long Java signature / paths; it carries no line numbers on its frames.
-    "system.md, java": (31482, 400),
+    "system.md, java": (31761, 400),
     "crash facts, fenix java": (325, 60),
     "user prompt, fenix java": (3349, 300),
 }

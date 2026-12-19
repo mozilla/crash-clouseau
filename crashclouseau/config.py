@@ -1226,6 +1226,11 @@ def get_agent_autofile(channel=None, product=None):
         # `report_bug.fresh_origin_days` also checks first-seen ordering and novelty flags.
         # 14 days is a policy default, not a measured cutoff. `0` or `null` disables the waiver.
         "fresh_origin_days": a.get("fresh_origin_days", 14),
+        # Keep the floor for unexplained faults on old code with scattered addresses.
+        # Setting any threshold to zero or null disables this rule.
+        "unexplained_origin_min_days": a.get("unexplained_origin_min_days", 365),
+        "scattered_address_max_share": a.get("scattered_address_max_share", 0.5),
+        "scattered_address_min_reports": a.get("scattered_address_min_reports", 5),
         # Recent-report window for the alternative population check. 0/null disables it.
         "population_days": a.get("population_days", 30),
         # Minimum signature age in days for the age-based decline. 0/null disables that check.
